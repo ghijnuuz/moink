@@ -1,142 +1,96 @@
-"""Periodic push scheduler, per-device change detection cache, and macOS launchd helper."""
+"""Periodic push scheduler, firmware-tag deduplication, single-instance lock, and launchd helper."""
 
 from __future__ import annotations
 
-import json
+import contextlib
 import os
 import plistlib
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Iterator, Optional
 
 from PIL import Image
 
-from .ble_transport import MoinkClient, _load_last_ble, create_moink_client
-from .protocol import encode_image_to_frame, frame_payload_sha256
-from .transport import (
+from .base_client import (
     MoinkBusyError,
     MoinkDeviceNotFoundError,
     MoinkTransportError,
+    is_valid_device_id,
 )
+from .ble_transport import MoinkClient, create_moink_client, validate_transport_args
+from .protocol import encode_image_to_frame, frame_payload_sha256, frame_tag64_hex
 
 AGENT_LABEL = "com.moink.usbpush"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "moink-push"
-LAST_STATE_FILE = DEFAULT_CACHE_DIR / "last_push.json"
+DEFAULT_LOCK_FILE = DEFAULT_CACHE_DIR / "push.lock"
 
 
-def _load_cache_map(cache_file: Path = LAST_STATE_FILE) -> Dict[str, Dict[str, object]]:
-    try:
-        if not cache_file.exists():
-            return {}
-        data = json.loads(cache_file.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("devices"), dict):
-            return {
-                str(k): v for k, v in data["devices"].items() if isinstance(v, dict)
-            }
-        # Legacy single-device format migration: do not conflate with named devices
-        if isinstance(data, dict) and isinstance(data.get("sha256"), str):
-            return {"default": {"sha256": data["sha256"], "ts": data.get("ts", 0)}}
-    except Exception:
-        pass
-    return {}
-
-
-def _save_cache_map(
-    devices: Dict[str, Dict[str, object]], cache_file: Path = LAST_STATE_FILE
-) -> None:
-    try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(
-            json.dumps({"devices": devices}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
-
-
-def _load_last_hash(
-    device_key: str, cache_file: Path = LAST_STATE_FILE
-) -> Optional[str]:
-    entry = _load_cache_map(cache_file).get(device_key)
-    if entry and isinstance(entry.get("sha256"), str):
-        return str(entry["sha256"])
-    return None
-
-
-def _save_last_hash(
-    device_key: str, sha256: str, cache_file: Path = LAST_STATE_FILE
-) -> None:
-    devices = _load_cache_map(cache_file)
-    devices[device_key] = {"sha256": sha256, "ts": int(time.time())}
-    _save_cache_map(devices, cache_file)
-
-
-def invalidate_push_cache(
-    device_key: Optional[str] = None, cache_file: Path = LAST_STATE_FILE
-) -> None:
-    """Invalidate cached last-pushed hash for one device (or all devices if None).
-
-    Called after `clear` so the next `--skip-unchanged` push repaints the screen.
-    """
-    if not cache_file.exists():
+@contextlib.contextmanager
+def push_instance_lock(lock_file: Path = DEFAULT_LOCK_FILE) -> Iterator[None]:
+    """Acquire a non-blocking exclusive file lock to prevent overlapping device operations."""
+    if os.name == "nt":
+        yield
         return
-    if device_key is None:
-        _save_cache_map({}, cache_file)
-        return
-    devices = _load_cache_map(cache_file)
-    candidates = {device_key}
-    if device_key.startswith("usb:"):
-        candidates.add(device_key[4:])
-    elif not device_key.startswith("ble:"):
-        candidates.add(f"usb:{device_key}")
-    removed = False
-    for k in list(devices.keys()):
-        if k in candidates:
-            del devices[k]
-            removed = True
-    if removed:
-        _save_cache_map(devices, cache_file)
+    import fcntl
+
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError as exc:
+            raise MoinkBusyError("另一推图/设备操作进程正在运行，跳过本轮避免通道冲突") from exc
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
-def _client_device_key(client: MoinkClient, explicit_key: Optional[str] = None) -> str:
-    if explicit_key:
-        return explicit_key
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _device_label(client: MoinkClient) -> str:
+    dev_id = getattr(client, "device_id", None)
+    if is_valid_device_id(dev_id):
+        return f"dev:{dev_id}"
     ep = getattr(client, "port", None)
     if ep:
-        if str(ep).startswith("ble:"):
-            return str(ep)
-        return f"usb:{ep}"
-    ser = getattr(client, "_ser", None)
-    if ser is not None:
-        return f"stream:{id(ser)}"
-    return f"client:{id(client)}"
+        s = str(ep)
+        return s if s.startswith(("ble:", "usb:", "dev:")) else f"usb:{s}"
+    return "device"
 
 
-def _pre_open_device_key(
-    *,
-    via: Optional[str],
-    port: Optional[str],
-    ble_addr: Optional[str],
-    ble_name: Optional[str],
-    device_key: Optional[str],
-) -> Optional[str]:
-    """Compute a stable device key before opening BLE (avoids scanning when unchanged)."""
-    if device_key:
-        return device_key
-    if port:
-        return f"usb:{port}"
-    if ble_addr:
-        return f"ble:{ble_addr}"
-    if ble_name:
-        return f"ble:{ble_name}"
-    mode = (via or os.environ.get("MOINK_VIA") or "auto").strip().lower()
-    if mode == "ble":
-        cached = _load_last_ble()
-        if cached and (cached.get("name") or cached.get("address")):
-            return f"ble:{cached.get('name') or cached.get('address')}"
-    return None
+def _status_is_healthy_dashboard(info: Dict[str, str]) -> bool:
+    """True iff device is idle (disp=0) and explicitly confirms live dashboard (wp_act=0, disp_err=0, live=1)."""
+    return (
+        info.get("disp") == "0"
+        and info.get("wp_act") == "0"
+        and info.get("disp_err", "0") in ("", "0")
+        and info.get("live") == "1"
+    )
 
 
 def push_image_once(
@@ -146,67 +100,105 @@ def push_image_once(
     port: Optional[str] = None,
     ble_addr: Optional[str] = None,
     ble_name: Optional[str] = None,
-    device_key: Optional[str] = None,
     dither: str = "none",
     panel: int = 1,
     skip_unchanged: bool = True,
+    keepalive_if_skipped: bool = False,
     force: bool = False,
     wait_done: bool = False,
     dry_run: bool = False,
-    cache_file: Path = LAST_STATE_FILE,
+    lock_file: Optional[Path] = None,
     client_factory: Optional[Callable[[], MoinkClient]] = None,
 ) -> dict:
-    """Encode an image and push to MoInk (auto: USB first, BLE fallback), skipping identical frames per device."""
+    """Encode an image and push to MoInk (auto: USB first, BLE fallback), skipping via device tag."""
     frame = encode_image_to_frame(img, dither=dither, panel=panel)
     digest = frame_payload_sha256(frame)
+    frame_tag = frame_tag64_hex(frame)
 
     if dry_run:
-        return {"action": "dry_run", "bytes": len(frame), "sha256": digest}
+        return {"action": "dry_run", "bytes": len(frame), "sha256": digest, "tag": frame_tag}
 
-    # Fast-path cache check if we already know the explicit target key without creating a client
-    pre_key = None if client_factory else _pre_open_device_key(
-        via=via, port=port, ble_addr=ble_addr, ble_name=ble_name, device_key=device_key
-    )
-    if pre_key and skip_unchanged and not force:
-        if _load_last_hash(pre_key, cache_file) == digest:
-            return {"action": "skipped", "reason": "unchanged", "sha256": digest, "device": pre_key}
+    lock_cm = push_instance_lock(lock_file) if lock_file is not None else contextlib.nullcontext()
+    with lock_cm:
+        return _push_frame_locked(
+            frame,
+            digest,
+            frame_tag,
+            via=via,
+            port=port,
+            ble_addr=ble_addr,
+            ble_name=ble_name,
+            skip_unchanged=skip_unchanged,
+            keepalive_if_skipped=keepalive_if_skipped,
+            force=force,
+            wait_done=wait_done,
+            client_factory=client_factory,
+        )
 
+
+def _push_frame_locked(
+    frame: bytes,
+    digest: str,
+    frame_tag: str,
+    *,
+    via: Optional[str],
+    port: Optional[str],
+    ble_addr: Optional[str],
+    ble_name: Optional[str],
+    skip_unchanged: bool,
+    keepalive_if_skipped: bool,
+    force: bool,
+    wait_done: bool,
+    client_factory: Optional[Callable[[], MoinkClient]],
+) -> dict:
     client = (
         client_factory()
         if client_factory
         else create_moink_client(via=via, port=port, ble_addr=ble_addr, ble_name=ble_name)
     )
-
-    # Check device-scoped cache before opening transport (covers multi-device USB / custom factories)
-    eff_key = pre_key or _client_device_key(client, explicit_key=device_key)
-    if skip_unchanged and not force:
-        if _load_last_hash(eff_key, cache_file) == digest:
-            return {"action": "skipped", "reason": "unchanged", "sha256": digest, "device": eff_key}
+    want_skip = bool(skip_unchanged and not force)
 
     with client:
-        # After open, BLE client resolves its real target label (e.g. ble:MoInk-A1B2)
-        resolved_key = _client_device_key(client, explicit_key=device_key)
-        if resolved_key != eff_key and skip_unchanged and not force:
-            if _load_last_hash(resolved_key, cache_file) == digest:
+        if want_skip:
+            # Single status/keepalive RTT using transport native timeout (30s BLE pairing, 2s USB).
+            # Firmware-reported 64-bit `tag` is the sole authoritative dedup source of truth.
+            status_info: Optional[Dict[str, str]] = None
+            try:
+                status_info = client.ping(keepalive=keepalive_if_skipped)
+            except Exception:
+                if keepalive_if_skipped:
+                    try:
+                        status_info = client.ping(keepalive=False)
+                    except Exception:
+                        status_info = None
+                else:
+                    status_info = None
+
+            if (
+                status_info is not None
+                and _status_is_healthy_dashboard(status_info)
+                and status_info.get("tag", "").upper() == frame_tag
+            ):
                 return {
                     "action": "skipped",
-                    "reason": "unchanged",
+                    "reason": "unchanged_keepalive" if keepalive_if_skipped else "unchanged",
                     "sha256": digest,
-                    "device": resolved_key,
+                    "tag": frame_tag,
+                    "device": _device_label(client),
+                    "endpoint": getattr(client, "port", None),
                 }
+
         rep = client.push_frame(frame, wait_done=wait_done)
         endpoint = getattr(client, "port", None)
-        final_key = resolved_key
+        dev_label = _device_label(client)
 
-    _save_last_hash(final_key, digest, cache_file)
-    if pre_key and pre_key != final_key:
-        _save_last_hash(pre_key, digest, cache_file)
     return {
         "action": "pushed",
         "bytes": len(frame),
         "sha256": digest,
+        "tag": frame_tag,
         "endpoint": endpoint,
-        "device": final_key,
+        "device": dev_label,
         "reply": rep,
     }
 
@@ -222,9 +214,10 @@ def run_watch_loop(
     dither: str = "none",
     panel: int = 1,
     skip_unchanged: bool = True,
+    keepalive: bool = False,
     wait_done: bool = False,
     max_ticks: Optional[int] = None,
-    cache_file: Path = LAST_STATE_FILE,
+    lock_file: Optional[Path] = None,
     client_factory: Optional[Callable[[], MoinkClient]] = None,
     log_fn: Callable[[str], None] = print,
 ) -> int:
@@ -244,8 +237,9 @@ def run_watch_loop(
                 dither=dither,
                 panel=panel,
                 skip_unchanged=skip_unchanged,
+                keepalive_if_skipped=keepalive,
                 wait_done=wait_done,
-                cache_file=cache_file,
+                lock_file=lock_file,
                 client_factory=client_factory,
             )
             if res["action"] == "skipped":
@@ -256,14 +250,13 @@ def run_watch_loop(
         except MoinkDeviceNotFoundError as exc:
             log_fn(f"[{time.strftime('%H:%M:%S')}] 设备未连接，等待下次检测: {exc}")
         except MoinkBusyError as exc:
-            log_fn(f"[{time.strftime('%H:%M:%S')}] 设备刷屏中，等待下次: {exc}")
+            log_fn(f"[{time.strftime('%H:%M:%S')}] 设备忙，等待下次: {exc}")
         except (MoinkTransportError, OSError, TimeoutError) as exc:
             log_fn(f"[{time.strftime('%H:%M:%S')}] 传输异常，下轮自动重试: {exc}")
         except KeyboardInterrupt:
             log_fn("\n已停止监控推送。")
             return 0
         except Exception as exc:
-            # Guard against unexpected third-party driver errors (SerialException / BleakError)
             log_fn(f"[{time.strftime('%H:%M:%S')}] 推图异常（下轮重试）: {type(exc).__name__}: {exc}")
 
         if max_ticks is not None and ticks >= max_ticks:
@@ -282,6 +275,16 @@ def launch_agent_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 
 
+def _is_launchctl_not_loaded(res: subprocess.CompletedProcess) -> bool:
+    """Strictly match service-not-found (rc 3/113) while EXCLUDING domain errors (rc 112)."""
+    stderr = (res.stderr or "").lower()
+    if res.returncode == 112 or "could not find domain" in stderr:
+        return False
+    return res.returncode in (3, 113) or any(
+        tok in stderr for tok in ("could not find service", "service not loaded", "no such process")
+    )
+
+
 def install_launch_agent(
     *,
     interval_s: int = 120,
@@ -292,9 +295,11 @@ def install_launch_agent(
     landscape: bool = False,
     custom_json: Optional[str] = None,
     custom_cmd: Optional[str] = None,
+    keepalive: bool = False,
     project_dir: Optional[Path] = None,
 ) -> Path:
     """Install a macOS LaunchAgent that pushes Mac status periodically in the background."""
+    via = validate_transport_args(via=via, port=port, ble_addr=ble_addr, ble_name=ble_name)
     repo_root = (project_dir or Path(__file__).resolve().parent.parent).resolve()
     py = sys.executable
 
@@ -308,6 +313,8 @@ def install_launch_agent(
         "--skip-unchanged",
         "--quiet-offline",
     ]
+    if keepalive:
+        prog_args.append("--keepalive")
     if port:
         prog_args.extend(["--port", port])
     if ble_addr:
@@ -338,22 +345,56 @@ def install_launch_agent(
     }
 
     plist_file = launch_agent_path()
-    plist_file.parent.mkdir(parents=True, exist_ok=True)
-    with plist_file.open("wb") as f:
-        plistlib.dump(plist_data, f)
-
     uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], stderr=subprocess.DEVNULL)
-    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_file)], check=True)
+
+    try:
+        bo = subprocess.run(
+            ["launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if bo.returncode != 0 and not _is_launchctl_not_loaded(bo):
+            detail = (bo.stderr or bo.stdout or f"exit {bo.returncode}").strip()
+            raise MoinkTransportError(f"卸载旧 launchd 任务失败（保留原 plist 未修改）: {detail}")
+
+        _atomic_write_bytes(plist_file, plistlib.dumps(plist_data))
+
+        res = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_file)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            raise MoinkTransportError(f"加载 launchd 后台任务失败: {detail}")
+    except MoinkTransportError:
+        raise
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise MoinkTransportError(f"执行 launchctl 失败: {exc}") from exc
     return plist_file
 
 
 def uninstall_launch_agent() -> bool:
-    """Unload and remove the macOS LaunchAgent."""
+    """Unload and remove the macOS LaunchAgent, surfacing real launchctl errors."""
     plist_file = launch_agent_path()
     uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], stderr=subprocess.DEVNULL)
+    try:
+        res = subprocess.run(
+            ["launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise MoinkTransportError(f"卸载 launchd 后台任务失败（未删除 plist）: {exc}") from exc
+
+    if res.returncode != 0 and not _is_launchctl_not_loaded(res):
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise MoinkTransportError(f"卸载 launchd 后台任务失败（保留 plist 未删除）: {detail}")
+
     if plist_file.exists():
         plist_file.unlink()
         return True
-    return False
+    return res.returncode == 0

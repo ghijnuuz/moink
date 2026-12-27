@@ -1,4 +1,4 @@
-# MoInk Mac USB + BLE 绘图与定时推图工具 (`moink_push`)
+# MoInk Mac USB + BLE 绘图、壁纸与定时推图工具 (`moink`)
 
 面向 **MoInk 3.98 寸四色墨水屏（768×552，黑/白/黄/红）+ ESP32-C3 整合板（含 V1.0 整合板）** 的 macOS 原生推图套件，配套仓库内的精简桌面固件 **`env:moink_desk`**（USB + BLE 5.0 双通道，无 Wi-Fi）。
 
@@ -6,28 +6,51 @@
 
 | 环境 | 定位 | 通信方式 | 刷机包 |
 |---|---|---|---|
-| **`env:moink_desk`**（桌面推图推荐） | 精简桌面直连版：去掉 Wi-Fi/网页/看板，**106 KB 片上 RAM 帧缓冲（零 Flash 擦写磨损）**，常开不自动关机（长按 3 秒主动关机，低电 <3.45 V 自动保护），保留按键双击图库与老排线防倒灌保护 | **USB + BLE 5.0 双通道** | `moink_desk_merged.bin`（运行 `tools/package_desk_bins.py --build` 生成） |
+| **`env:moink_desk`**（桌面推图推荐） | 精简桌面直连版：去掉 Wi-Fi/网页/看板，**106 KB 片上 RAM 帧缓冲（零 Flash 擦写磨损）**，常开不自动关机（长按 3 秒主动关机，低电 <3.45 V 自动保护），支持空闲自动壁纸、双击按键图库与老排线防倒灌保护 | **USB + BLE 5.0 双通道** | `moink_desk_merged.bin`（运行 `tools/package_desk_bins.py --build` 生成） |
 | **`env:moink`**（原版原样保留，PlatformIO 默认环境） | 原版 MoInk R1.4.4：手机热点网页传图 / 8 槽图库 / 看板 / 天气 / Wi-Fi OTA | Wi-Fi SoftAP / STA | `flash_kit/moink_R1.4.4_merged.bin` |
 
 两套固件共用同一份 4 MB `partitions.csv`、NVS 设置（屏型 A0/A1、整合板引脚 `preset=2`、翻转 `vrot`）和 8 槽 `store` 图库，可用 `flash_moink.py --mode 2` 无损互刷。
 
+---
+
+## 0. 安装短命令 `moink`（推荐）
+
+仓库根目录提供了 `pyproject.toml`，可编辑安装后在任意目录直接使用短命令 `moink`（仍完全兼容 `.venv/bin/python -m moink_push ...`）：
+
+```bash
+# 在仓库根目录执行一次即可
+uv pip install --python .venv/bin/python --no-deps -e .
+# 若未使用 uv，也可用：.venv/bin/pip install --no-deps -e .
+
+# 软链到 ~/.local/bin（确保 ~/.local/bin 在 PATH 中）
+mkdir -p ~/.local/bin
+ln -sfn "$(pwd)/.venv/bin/moink" ~/.local/bin/moink
+
+# 一键自检环境与硬件状态
+moink doctor
+```
+
 ### 默认传输模式：`--via auto`
 
 - **USB 优先，无 USB 时自动回退 BLE**：
-  1. 先毫秒级检查本地是否有 ESP32-C3 USB 串口（`VID 0x303A`），插线时直走 USB（<1 秒传帧，零蓝牙开销）；
+  1. 先毫秒级检查本地是否有 ESP32-C3 USB 串口（`VID 0x303A`）并握手 `MOUS`，插线时直走 USB（<1 秒传帧）；
   2. 未插 USB 时自动扫描并连接 `MoInk-XXXX` BLE 5.0 服务（~3 秒传帧，配合 MagSafe 磁吸无线充底座实现零线材桌面显示）；
+- **固件摘要去重与单实例锁**：固件在状态包中回报 64 位帧摘要（`tag`）与实时态标记（`live`），同一台板子插拔 USB 切换 BLE、甚至多台 Mac 推送均以设备当前屏幕为唯一真源不重复闪刷（无需本地去重缓存）；`push` 自带 `flock` 单实例锁防止后台任务并发冲突。
 - 可用 `--via usb` / `--via ble`（或环境变量 `MOINK_VIA`）、`--port`、`--ble-name`、`--ble-addr` 显式指定通道。
 
 ---
 
-## 1. 本地预览（硬件未到即可运行，在仓库根目录执行）
+## 1. 本地预览与离线自检（硬件未到即可运行）
 
 ```bash
+# 离线检查本机环境与后台任务状态
+moink doctor --offline
+
 # 生成竖屏 552×768 预览图（纯四色 + 墨水屏质感模拟）
-.venv/bin/python -m moink_push preview --out-dir preview_out --save-bin
+moink preview --out-dir preview_out --save-bin
 
 # 生成横屏 768×552 预览图
-.venv/bin/python -m moink_push preview --landscape --out-dir preview_out
+moink preview --landscape --out-dir preview_out
 
 # 运行自定义应用卡片示例
 .venv/bin/python -m moink_push.custom_example --preview preview_out/custom.png
@@ -43,7 +66,7 @@
 
 > `moink_desk_*.bin` 已被 `.gitignore` 忽略；如需重新生成，请使用独立脚本 `tools/package_desk_bins.py`（**不要**用原版 `tools/package_bins.py`，后者仅打包原版 `env:moink`）。
 
-1. 如本地尚无 `moink_desk_merged.bin`，先一键编译打包：
+1. 编译打包：
 
 ```bash
 .venv/bin/python tools/package_desk_bins.py --build
@@ -61,19 +84,20 @@
 
 > 如需切回原版 MoInk 网页版，只需用同一命令刷回 `flash_kit/moink_R1.4.4_merged.bin`（选方式 2 可保留设置与图库）。
 
-### 步骤 B：一键配置整合板引脚 + A1 屏（USB 或 BLE 均可）
+### 步骤 B：一键自检与配置整合板引脚 + A1 屏（USB 或 BLE 均可）
 
 按一下按键开机后执行：
 
 ```bash
-# 同时扫描 USB 串口与附近 BLE 设备
-.venv/bin/python -m moink_push scan
+# 一键自检 USB/BLE、固件、引脚预设、屏幕供电与后台任务
+moink doctor
 
-# 查询状态（默认 auto：USB 优先，无 USB 走 BLE）
-.venv/bin/python -m moink_push status
+# 查看可读状态摘要（脚本解析可加 --json）
+moink status
+moink status --json
 
 # 写入整合板引脚 (preset=2) + A1 屏并安全软重启
-.venv/bin/python -m moink_push setup --preset board --panel A1 --reboot
+moink setup --preset board --panel A1 --reboot
 ```
 
 ### 步骤 C：蓝牙安全模式（默认模式 A，支持切模式 B）
@@ -87,13 +111,13 @@
 
 ```bash
 # 切到模式 B：设置自定义 6 位配对码（会自动清除旧绑定，下次连接时 macOS 弹窗输一次即可）
-.venv/bin/python -m moink_push setup --ble-pin 482916
+moink setup --ble-pin 482916
 
 # 切回默认模式 A（免码加密配对）
-.venv/bin/python -m moink_push setup --ble-pin off
+moink setup --ble-pin off
 
 # 换绑新 Mac（仅清除设备端绑定，不改变当前 A/B 模式）
-.venv/bin/python -m moink_push setup --ble-unpair
+moink setup --ble-unpair
 ```
 
 > 切换模式或清除绑定后，如果当前 Mac 曾经配对过，请先在 **macOS 系统设置 → 蓝牙** 里对 `MoInk-XXXX` 点击「忽略此设备」，再重新连接配对。长按机身按键 20 秒恢复出厂也会一并清除 BLE 绑定与 PIN。
@@ -101,38 +125,66 @@
 若画面上下颠倒，执行一次即可（立即生效，无需重启）：
 
 ```bash
-.venv/bin/python -m moink_push setup --vrot 1
+moink setup --vrot 1
 ```
 
 ---
 
-## 3. 日常推图与定时后台运行
+## 3. 日常推图、空闲壁纸与定时后台运行
 
 ```bash
 # 立即推一帧（默认 auto：插线走 USB，放无线充走 BLE）
-.venv/bin/python -m moink_push push --wait
+moink push --wait
 
 # 强制走蓝牙或 USB
-.venv/bin/python -m moink_push push --via ble --wait
-.venv/bin/python -m moink_push push --via usb --wait
+moink push --via ble --wait
+moink push --via usb --wait
 
 # 推送任意本地图片（支持 PNG/JPG/WebP，默认 Atkinson 四色抖动）
-.venv/bin/python -m moink_push image /path/to/photo.jpg --dither atkinson --wait
+moink image /path/to/photo.jpg --dither atkinson --wait
 
 # 前台每 2 分钟自动刷新（无变化自动跳过）
-.venv/bin/python -m moink_push watch --interval 120
+moink watch --interval 120
 
 # 安装 macOS launchd 后台定时任务（默认 auto，每 2 分钟静默刷新）
-.venv/bin/python -m moink_push install-agent --interval 120
+moink install-agent --interval 120
 
 # 卸载后台定时任务
-.venv/bin/python -m moink_push uninstall-agent
+moink uninstall-agent
 
 # 清残影（2 轮）
-.venv/bin/python -m moink_push clear --cycles 2 --wait
+moink clear --cycles 2 --wait
 ```
 
-> **macOS 蓝牙权限提示**：如果后台 `launchd` 任务需要使用 BLE，首次安装前先在前台运行一次 `.venv/bin/python -m moink_push scan`，在系统弹窗中允许终端 / Python 访问蓝牙。
+### 空闲自动壁纸（子命令 `wp` / `wallpaper`）
+
+当 Mac 休眠、拔线或停止推送超过设定时长后，设备可自动切换到本地预存壁纸（复用原版 8 槽 `store` 分区，与双击按键图库互通；默认关闭自动切图，开启后默认每 30 分钟自动轮换；满 8 张报错提示先删；Mac 恢复推图自动切回看板）：
+
+```bash
+# 1. 上传单张或批量上传多张壁纸（复用单次连接；--show 仅对最后一张立即预览）
+moink wp add ~/Pictures/wp1.jpg ~/Pictures/wp2.png --dither atkinson --fit cover
+moink wp add ~/Pictures/wp3.jpg --show
+
+# 2. 查看壁纸列表（结合本地索引显示原文件名与当前槽位）
+moink wp ls
+moink wp ls --json
+
+# 3. 快捷开启 / 关闭空闲切壁纸（开启后默认沿用 30 分钟轮换）
+moink wp on 10m                         # 10 分钟无推送自动切壁纸
+moink wp on 10m --rotate 1h             # 10 分钟切壁纸，每小时轮换（--rotate off 固定单张）
+moink wp off                            # 关回默认关闭状态（保留已存壁纸）
+
+# 4. 完整策略配置 / 手动切换 / 删除 / 清空
+moink wp config --idle 10m --rotate 30m
+moink wp status
+moink wp show 0                         # 省略槽号则切下一张
+moink wp rm 0
+moink wp clear
+```
+
+> 若推送无时钟的静态自定义看板并开启了 `--skip-unchanged`，可给 `watch` / `install-agent` 加上 `--keepalive`，跳过刷屏时发一次 8 字节 `PING (a0=1)` 续期（固件返回约 76 B 短报文，含 `live` 与 64 位帧摘要 `tag`，BLE 侧按 `MTU-3` 分片重组，兼容最低 23 B BLE MTU），若已切壁纸、重启或上次刷屏异常则自动补推回看板。
+
+> **macOS 蓝牙权限提示**：如果后台 `launchd` 任务需要使用 BLE，首次安装前先在前台运行一次 `moink scan`，在系统弹窗中允许终端 / Python 访问蓝牙。
 
 ---
 
@@ -158,7 +210,7 @@
 ```
 
 ```bash
-.venv/bin/python -m moink_push install-agent --interval 120 --custom-cmd "/path/to/my_info.sh"
+moink install-agent --interval 120 --custom-cmd "/path/to/my_info.sh"
 ```
 
 ### 方式 2：Python Hook
@@ -169,9 +221,11 @@
 
 ## 5. USB / BLE 共享协议摘要（`MOUS`）
 
-- **USB（`src/usb_frame.c`）**：8 字节命令头 `MOUS + cmd + a0 + a1 + a2`（`F` 后紧跟 16B MoInk 帧头，收 `MOINK_USB READY` 后流式发 105,984 B 载荷；`B` 用于配置 BLE 安全模式与解绑）。
+固件通过 [src/desk_cmd.c](../src/desk_cmd.c) 统一维护 USB 与 BLE 的命令语义：
+
+- **USB（`src/usb_frame.c`）**：8 字节命令头 `MOUS + cmd + a0 + a1 + a2`（`F` `a0=0` 实时 RAM 刷屏、`a0=1` 存入壁纸库且 `a1=1` 顺便显示；`B` 管理 BLE 安全与解绑；`W` 管理空闲壁纸策略与槽位；`P` `a0=0` 全量状态、`a0=1` 保活续期短包）。
 - **BLE 5.0 GATT（`src/ble_frame.c`）**：Service UUID `6d6f696e-6b00-4000-8000-000000000001`（全部特征值强制 LE Secure Connections AES-128 加密与已绑定主机认证）
-  - `INFO (...0002, Read+Enc)`：返回 `MOINK_USB PONG ... ble_sec=just_works|pin bonded=0|1` 状态行
-  - `CTRL (...0003, Write+Enc)`：同 USB `MOUS` 命令（`P` / `F`+16B头 / `A` / `C` / `B` / `K` / `R`）
+  - `INFO (...0002, Read+Enc)`：返回 `MOINK_USB PONG id=XXXX ver=... ble_sec=just_works|pin bonded=0|1 wp_cnt=... wp_act=... wp_idle=... wp_rot=... live=0|1 tag=...` 全量状态行（GATT Read 不受 Notify MTU 限制）
+  - `CTRL (...0003, Write+Enc)`：同 USB `MOUS` 命令（`P` / `F`+16B头 / `A` / `C` / `B` / `W` / `K` / `R`）；`P (a0=1)` 保活回发短报文，耗时擦写 Flash 的壁纸保存交由 `frame_task` 异步执行并按连接代次校验回包，不阻塞 NimBLE 主任务（删槽/清库为 O(1) 纯 NVS 提交）
   - `DATA (...0004, Write+WriteNoRsp+Enc)`：`2B 大端 seq + 分片载荷`（每 16 包 + 末包走 Write With Response 窗口同步，逐包验序、末包验 CRC16）
-  - `STATUS (...0005, Notify)`：`MOINK_USB READY/OK/ERR/PONG ...` 回复行（仅在链路加密且已绑定后发送）
+  - `STATUS (...0005, Notify)`：`MOINK_USB READY/OK/ERR/PONG ...` 回复行（仅在链路加密且已绑定后发送；超长行按 `MTU-3` 分片发送并以 `\n` 结尾重组，兼容 23..256 B 所有 BLE MTU）

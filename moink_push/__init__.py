@@ -1,3 +1,3 @@
-"""MoInk USB push toolkit for macOS."""
+"""MoInk USB/BLE push, wallpaper, and diagnostics toolkit for macOS."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

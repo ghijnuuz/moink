@@ -48,6 +48,7 @@ docs/ref/
 # ---- Python ----
 __pycache__/
 *.pyc
+*.egg-info/
 .venv/
 
 # ---- 编辑器 ----

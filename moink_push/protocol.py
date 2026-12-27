@@ -70,9 +70,21 @@ CMD_CONFIG = ord("C")
 CMD_CLEAR = ord("K")
 CMD_REBOOT = ord("R")
 CMD_BLESEC = ord("B")
+CMD_WALLPAPER = ord("W")
 BLESEC_CLEAR_PIN = 0
 BLESEC_SET_PIN = 1
 BLESEC_UNPAIR = 2
+FRAME_TARGET_LIVE = 0
+FRAME_TARGET_WALLPAPER = 1
+WP_SUB_CONFIG = 0
+WP_SUB_SHOW = 1
+WP_SUB_DELETE = 2
+WP_SUB_CLEAR = 3
+WP_KEEP_U32 = 0xFFFFFFFF
+WP_SLOT_NEXT = 0xFF
+WP_MAX_SLOTS = 8
+WP_MIN_SEC = 30
+WP_MAX_SEC = 7 * 86400
 ARG_KEEP = 0xFF
 REPLY_PREFIX = "MOINK_USB "
 
@@ -105,6 +117,17 @@ def crc16_ccitt_false(data: bytes) -> int:
     for b in data:
         crc = ((crc << 8) & 0xFFFF) ^ table[((crc >> 8) ^ b) & 0xFF]
     return crc
+
+
+def frame_tag64_hex(data: bytes) -> str:
+    """64-bit FNV-1a content tag matching firmware desk_frame_hash64() (16 uppercase hex chars)."""
+    h = 0xCBF29CE484222325
+    mask = 0xFFFFFFFFFFFFFFFF
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & mask
+    if h == 0:
+        h = 1
+    return f"{h:016X}"
 
 
 def rotate_cw_90(indices: bytes, w: int, h: int) -> bytes:

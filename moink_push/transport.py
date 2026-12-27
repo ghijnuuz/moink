@@ -20,22 +20,20 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Protocol
 
+from .base_client import (
+    BaseMoinkClient,
+    MoinkBusyError,
+    MoinkDeviceNotFoundError,
+    MoinkTransportError,
+)
 from .protocol import (
-    ARG_KEEP,
-    BLESEC_CLEAR_PIN,
-    BLESEC_SET_PIN,
-    BLESEC_UNPAIR,
-    CMD_BLESEC,
-    CMD_CLEAR,
-    CMD_CONFIG,
     CMD_FRAME,
-    CMD_PING,
-    CMD_REBOOT,
     FRAME_HDR_LEN,
+    FRAME_TARGET_LIVE,
+    FRAME_TARGET_WALLPAPER,
     FRAME_TOTAL_LEN,
-    USB_MAGIC,
+    WP_MAX_SLOTS,
     build_usb_cmd,
-    crc16_ccitt_false,
     parse_frame_header,
     parse_reply_line,
 )
@@ -51,18 +49,6 @@ FALLBACK_VIDS = {
     0x10C4: 2,  # CP210x
     0x0403: 3,  # FTDI
 }
-
-
-class MoinkTransportError(RuntimeError):
-    """Base error for USB / BLE communication with MoInk."""
-
-
-class MoinkDeviceNotFoundError(MoinkTransportError):
-    """No MoInk USB or BLE device was found."""
-
-
-class MoinkBusyError(MoinkTransportError):
-    """Device is currently refreshing the e-ink panel."""
 
 
 @dataclass
@@ -226,8 +212,10 @@ class ByteStream(Protocol):
     def close(self) -> None: ...
 
 
-class MoinkUSBClient:
+class MoinkUSBClient(BaseMoinkClient):
     """High-level client speaking the MOUS protocol over ESP32-C3 USB-Serial/JTAG."""
+
+    transport_name = "usb"
 
     def __init__(
         self,
@@ -236,6 +224,7 @@ class MoinkUSBClient:
         stream: Optional[ByteStream] = None,
         chunk_size: int = 1024,
         chunk_delay: float = 0.0,
+        device_id: Optional[str] = None,
     ) -> None:
         self._port_arg = port
         self.port: Optional[str] = port
@@ -245,11 +234,15 @@ class MoinkUSBClient:
         self.chunk_size = chunk_size
         self.chunk_delay = chunk_delay
         self._rx_buf = bytearray()
-        self.transport_name = "usb"
+        self._initial_device_id = device_id
+        self._device_id = device_id
+        self._wp_supported = None
 
     def open(self) -> "MoinkUSBClient":
         if self._ser is not None:
             return self
+        self._reset_session_state()
+        self._device_id = self._initial_device_id
         try:
             serial_cls = _make_no_reset_serial_class()
         except ImportError as exc:
@@ -266,7 +259,6 @@ class MoinkUSBClient:
         ser.rtscts = False
         ser.dsrdtr = False
         ser.xonxoff = False
-        # Set both False BEFORE open(); _NoResetSerial clears RTS+DTR atomically inside open()
         ser.rts = False
         ser.dtr = False
         try:
@@ -291,12 +283,7 @@ class MoinkUSBClient:
                 self._ser.close()
             finally:
                 self._ser = None
-
-    def __enter__(self) -> "MoinkUSBClient":
-        return self.open()
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
+        self._reset_session_state()
 
     def _require_stream(self) -> ByteStream:
         if self._ser is None:
@@ -364,16 +351,12 @@ class MoinkUSBClient:
         except Exception:
             pass
 
-    def ping(self, timeout: float = 2.0) -> Dict[str, str]:
-        """Query device status over USB."""
+    def _send_ctrl(self, cmd_bytes: bytes, timeout: float = 4.0) -> Dict[str, str]:
         self._require_stream()
         self._drain_input()
-        self._safe_write(build_usb_cmd(CMD_PING))
+        self._safe_write(cmd_bytes)
         self._safe_flush()
-        rep = self._read_reply(timeout=timeout)
-        if rep.get("status") != "PONG":
-            raise MoinkTransportError(f"Unexpected PING reply: {rep.get('raw')}")
-        return rep
+        return self._read_reply(timeout=timeout)
 
     def push_frame(
         self,
@@ -382,20 +365,27 @@ class MoinkUSBClient:
         busy_retries: int = 6,
         busy_retry_delay: float = 5.0,
         display_timeout: float = 65.0,
+        *,
+        save_wallpaper: bool = False,
+        show_wallpaper: bool = False,
     ) -> Dict[str, str]:
-        """Push a validated 106,000-byte MoInk frame over USB."""
+        """Push a validated 106,000-byte MoInk frame over USB (live display or wallpaper store)."""
         if len(frame) != FRAME_TOTAL_LEN:
             raise ValueError(f"Frame must be {FRAME_TOTAL_LEN} bytes, got {len(frame)}")
         parse_frame_header(frame[:FRAME_HDR_LEN])
 
         self._require_stream()
+        if save_wallpaper:
+            self._ensure_wallpaper_ready()
         hdr = frame[:FRAME_HDR_LEN]
         payload = frame[FRAME_HDR_LEN:]
+        a0 = FRAME_TARGET_WALLPAPER if save_wallpaper else FRAME_TARGET_LIVE
+        a1 = 1 if (save_wallpaper and show_wallpaper) else 0
 
         attempt = 0
         while True:
             self._drain_input()
-            self._safe_write(build_usb_cmd(CMD_FRAME) + hdr)
+            self._safe_write(build_usb_cmd(CMD_FRAME, a0, a1) + hdr)
             self._safe_flush()
 
             rep = self._read_reply(timeout=5.0)
@@ -408,6 +398,10 @@ class MoinkUSBClient:
                     time.sleep(busy_retry_delay)
                     continue
                 raise MoinkBusyError(f"设备正在刷屏，重试 {busy_retries} 次仍忙")
+            if status == "ERR" and rep.get("detail", "").startswith("store_full"):
+                raise MoinkTransportError(
+                    f"设备壁纸库已满（最多 {WP_MAX_SLOTS} 张），请先用 `moink wp rm <槽号>` 或 `moink wp clear` 清理后再上传"
+                )
             raise MoinkTransportError(f"设备拒绝帧头: {rep.get('raw')}")
 
         mv = memoryview(payload)
@@ -417,269 +411,17 @@ class MoinkUSBClient:
                 time.sleep(self.chunk_delay)
         self._safe_flush()
 
-        rep_ok = self._read_reply(timeout=10.0)
+        rep_ok = self._read_reply(timeout=12.0)
         if rep_ok.get("status") != "OK":
+            if rep_ok.get("detail", "").startswith("store_full"):
+                raise MoinkTransportError(
+                    f"设备壁纸库已满（最多 {WP_MAX_SLOTS} 张），请先删除旧壁纸后再上传"
+                )
             raise MoinkTransportError(f"传图失败: {rep_ok.get('raw')}")
 
-        if wait_done:
+        if save_wallpaper:
+            self._validate_wallpaper_save_reply(rep_ok, expected_show=show_wallpaper)
+
+        if wait_done and (not save_wallpaper or rep_ok.get("show") == "1"):
             self.wait_display_idle(timeout=display_timeout)
         return rep_ok
-
-    def wait_display_idle(self, timeout: float = 65.0, poll_interval: float = 1.5) -> Dict[str, str]:
-        """Poll PING until disp=0 and verify disp_err == 0."""
-        deadline = time.monotonic() + timeout
-        time.sleep(0.3)
-        last: Dict[str, str] = {}
-        while time.monotonic() < deadline:
-            last = self.ping(timeout=2.0)
-            if last.get("disp") == "0":
-                err = last.get("disp_err", "0")
-                if err not in ("", "0"):
-                    raise MoinkTransportError(f"设备刷屏失败 (disp_err={err}): {last.get('raw')}")
-                return last
-            time.sleep(poll_interval)
-        raise MoinkTransportError(f"等待刷屏完成超时 ({timeout:.0f}s): {last}")
-
-    def configure(
-        self,
-        panel: Optional[int] = None,
-        vrot: Optional[int] = None,
-        preset: Optional[int] = None,
-        mark_setup_done: bool = False,
-    ) -> Dict[str, str]:
-        """Update panel (0=A0, 1=A1), vrot (0/1), and/or gpio_preset (0/1/2) over USB."""
-        self._require_stream()
-        self._drain_input()
-        a0 = ARG_KEEP if panel is None else (panel & 0x7F)
-        if mark_setup_done:
-            a0 = (a0 & 0x7F) | 0x80 if panel is not None else 0xFE
-        a1 = ARG_KEEP if vrot is None else (1 if vrot else 0)
-        a2 = ARG_KEEP if preset is None else (preset & 0xFF)
-        self._safe_write(build_usb_cmd(CMD_CONFIG, a0, a1, a2))
-        self._safe_flush()
-        rep = self._read_reply(timeout=3.0)
-        if rep.get("status") != "OK":
-            raise MoinkTransportError(f"配置失败: {rep.get('raw')}")
-        return rep
-
-    def clear_ghosting(self, cycles: int = 2) -> Dict[str, str]:
-        """Trigger asynchronous e-ink ghosting clean cycles (1..4)."""
-        self._require_stream()
-        self._drain_input()
-        c = max(1, min(4, int(cycles)))
-        self._safe_write(build_usb_cmd(CMD_CLEAR, c))
-        self._safe_flush()
-        rep = self._read_reply(timeout=3.0)
-        if rep.get("status") != "OK":
-            raise MoinkTransportError(f"清残影失败: {rep.get('raw')}")
-        return rep
-
-    def set_ble_pin(self, pin: Optional[int]) -> Dict[str, str]:
-        """Set 6-digit BLE Passkey (Mode B) or pass None to switch back to Mode A (Just Works)."""
-        self._require_stream()
-        self._drain_input()
-        if pin is None:
-            self._safe_write(build_usb_cmd(CMD_BLESEC, BLESEC_CLEAR_PIN))
-        else:
-            if not (0 <= int(pin) <= 999999):
-                raise ValueError("BLE PIN 必须是 6 位数字 (000000..999999)")
-            self._safe_write(build_usb_cmd(CMD_BLESEC, BLESEC_SET_PIN) + struct.pack(">I", int(pin)))
-        self._safe_flush()
-        rep = self._read_reply(timeout=3.0)
-        if rep.get("status") != "OK":
-            raise MoinkTransportError(f"设置 BLE 安全模式失败: {rep.get('raw')}")
-        return rep
-
-    def ble_unpair(self) -> Dict[str, str]:
-        """Clear stored BLE bond (unlock for pairing a new Mac)."""
-        self._require_stream()
-        self._drain_input()
-        self._safe_write(build_usb_cmd(CMD_BLESEC, BLESEC_UNPAIR))
-        self._safe_flush()
-        rep = self._read_reply(timeout=3.0)
-        if rep.get("status") != "OK":
-            raise MoinkTransportError(f"清除 BLE 绑定失败: {rep.get('raw')}")
-        return rep
-
-    def reboot(self) -> Dict[str, str]:
-        """Request safe desk_power_restart() (holds self-lock level across 100ms deep sleep)."""
-        self._require_stream()
-        self._drain_input()
-        self._safe_write(build_usb_cmd(CMD_REBOOT))
-        self._safe_flush()
-        rep = self._read_reply(timeout=3.0)
-        if rep.get("status") != "OK":
-            raise MoinkTransportError(f"重启请求失败: {rep.get('raw')}")
-        return rep
-
-
-class MockMoinkStream:
-    """In-memory mock of the ESP32-C3 MOUS firmware for offline end-to-end testing."""
-
-    def __init__(
-        self,
-        panel: int = 1,
-        preset: int = 2,
-        vrot: int = 0,
-        inject_log_noise: bool = True,
-        busy_once: bool = False,
-        disp_err: int = 0,
-    ) -> None:
-        self.panel = panel
-        self.preset = preset
-        self.vrot = vrot
-        self.setup_done = 1
-        self.ble_pin: Optional[int] = None
-        self.bonded = 1
-        self.inject_log_noise = inject_log_noise
-        self.busy_remaining = 1 if busy_once else 0
-        self.disp = 0
-        self.disp_err = disp_err
-        self.received_frames: List[bytes] = []
-        self.reboot_count = 0
-        self.clear_cycles: List[int] = []
-
-        self._tx_to_host = bytearray()
-        self._rx_from_host = bytearray()
-        self._state = "CMD"
-        self._cur_hdr: Optional[bytes] = None
-        self._expect_len = 0
-        self._expect_crc = 0
-
-    def _emit(self, line: str) -> None:
-        if self.inject_log_noise:
-            self._tx_to_host.extend(b"E (1234) diag: simulated stray log\r\n")
-        self._tx_to_host.extend((line + "\n").encode("utf-8"))
-
-    def write(self, data: bytes) -> int:
-        self._rx_from_host.extend(data)
-        self._process()
-        return len(data)
-
-    def _process(self) -> None:
-        while True:
-            if self._state == "CMD":
-                idx = self._rx_from_host.find(USB_MAGIC)
-                if idx < 0:
-                    if len(self._rx_from_host) > 3:
-                        del self._rx_from_host[:-3]
-                    return
-                if idx > 0:
-                    del self._rx_from_host[:idx]
-                if len(self._rx_from_host) < 8:
-                    return
-                cmd = self._rx_from_host[4]
-                a0, a1, a2 = self._rx_from_host[5], self._rx_from_host[6], self._rx_from_host[7]
-                if cmd == CMD_FRAME:
-                    if len(self._rx_from_host) < 8 + FRAME_HDR_LEN:
-                        return
-                    hdr = bytes(self._rx_from_host[8 : 8 + FRAME_HDR_LEN])
-                    del self._rx_from_host[: 8 + FRAME_HDR_LEN]
-                    self._handle_frame_hdr(hdr)
-                elif cmd == CMD_BLESEC and a0 == BLESEC_SET_PIN:
-                    if len(self._rx_from_host) < 12:
-                        return
-                    pin = struct.unpack(">I", bytes(self._rx_from_host[8:12]))[0]
-                    del self._rx_from_host[:12]
-                    if pin > 999999:
-                        self._emit("MOINK_USB ERR bad_pin")
-                    else:
-                        self.ble_pin = pin
-                        self.bonded = 0
-                        self._emit("MOINK_USB OK ble_sec=pin bonded=0")
-                else:
-                    del self._rx_from_host[:8]
-                    self._handle_simple_cmd(cmd, a0, a1, a2)
-            elif self._state == "PAYLOAD":
-                if len(self._rx_from_host) < self._expect_len:
-                    return
-                payload = bytes(self._rx_from_host[: self._expect_len])
-                del self._rx_from_host[: self._expect_len]
-                self._state = "CMD"
-                got_crc = crc16_ccitt_false(payload)
-                if got_crc != self._expect_crc:
-                    self._emit(f"MOINK_USB ERR crc got={got_crc:04X} want={self._expect_crc:04X}")
-                else:
-                    assert self._cur_hdr is not None
-                    self.received_frames.append(self._cur_hdr + payload)
-                    self._emit(f"MOINK_USB OK bytes={len(payload)} crc={got_crc:04X}")
-
-    def _handle_frame_hdr(self, hdr: bytes) -> None:
-        try:
-            info = parse_frame_header(hdr)
-        except ValueError:
-            self._emit("MOINK_USB ERR bad_header")
-            return
-        if self.busy_remaining > 0:
-            self.busy_remaining -= 1
-            self._emit("MOINK_USB ERR busy")
-            return
-        self._cur_hdr = hdr
-        self._expect_len = info["length"]
-        self._expect_crc = info["crc"]
-        self._state = "PAYLOAD"
-        self._emit("MOINK_USB READY")
-
-    def _handle_simple_cmd(self, cmd: int, a0: int, a1: int, a2: int) -> None:
-        if cmd == CMD_PING:
-            pname = "A1" if self.panel == 1 else "A0"
-            sec = "pin" if self.ble_pin is not None else "just_works"
-            self._emit(
-                f"MOINK_USB PONG ver=R1.4.4-desk api=2 panel={pname} preset={self.preset} "
-                f"vrot={self.vrot} disp={self.disp} disp_err={self.disp_err} bat_mv=4120 "
-                f"heap=145000 usb=1 ble=1 ble_sec={sec} bonded={self.bonded}"
-            )
-        elif cmd == CMD_BLESEC:
-            if a0 == BLESEC_CLEAR_PIN:
-                self.ble_pin = None
-                self.bonded = 0
-                self._emit("MOINK_USB OK ble_sec=just_works bonded=0")
-            elif a0 == BLESEC_UNPAIR:
-                self.bonded = 0
-                sec = "pin" if self.ble_pin is not None else "just_works"
-                self._emit(f"MOINK_USB OK ble_sec={sec} bonded=0")
-            else:
-                self._emit("MOINK_USB ERR bad_subcmd")
-        elif cmd == CMD_CONFIG:
-            reboot_needed = 0
-            if a0 == 0xFE:
-                self.setup_done = 1
-            elif a0 != ARG_KEEP:
-                if a0 & 0x80:
-                    self.setup_done = 1
-                self.panel = a0 & 0x7F
-            if a1 != ARG_KEEP:
-                self.vrot = 1 if a1 else 0
-            if a2 != ARG_KEEP:
-                if a2 != self.preset:
-                    reboot_needed = 1
-                self.preset = a2
-            self._emit(
-                f"MOINK_USB OK panel={'A1' if self.panel == 1 else 'A0'} "
-                f"vrot={self.vrot} preset={self.preset} reboot_needed={reboot_needed}"
-            )
-        elif cmd == CMD_CLEAR:
-            self.clear_cycles.append(a0)
-            self._emit(f"MOINK_USB OK clearing cycles={a0}")
-        elif cmd == CMD_REBOOT:
-            self.reboot_count += 1
-            self._emit("MOINK_USB OK rebooting")
-        else:
-            self._emit("MOINK_USB ERR unknown_cmd")
-
-    def flush(self) -> None:
-        pass
-
-    def read(self, size: int = 1) -> bytes:
-        if not self._tx_to_host:
-            return b""
-        n = min(size, len(self._tx_to_host))
-        out = bytes(self._tx_to_host[:n])
-        del self._tx_to_host[:n]
-        return out
-
-    def reset_input_buffer(self) -> None:
-        self._tx_to_host.clear()
-
-    def close(self) -> None:
-        pass
