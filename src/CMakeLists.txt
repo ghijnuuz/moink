@@ -1,25 +1,43 @@
 cmake_minimum_required(VERSION 3.16)
 
-set(MOINK_SRCS
-    "main.c" "epd_drv.c" "settings.c" "netif_ap.c" "captive.c"
-    "ota_web.c" "frame.c" "power.c" "store.c" "net_fetch.c"
-    "rotation.c" "font_bitmap.c" "manual_canvas.c" "fb.c" "ui.c"
-    "netdata.c" "screen.c")
+if(CONFIG_BT_NIMBLE_ENABLED)
+    # MoInk Desk 精简版（env:moink_desk）：USB + BLE 5.0 双通道，无 Wi-Fi / 网页 / 看板
+    set(MOINK_DESK_SRCS
+        "main_desk.c" "epd_drv.c" "settings.c" "store.c"
+        "desk_power.c" "desk_frame.c" "usb_frame.c" "ble_frame.c")
 
-idf_component_register(
-    SRCS ${MOINK_SRCS}
-    INCLUDE_DIRS "."
-    PRIV_REQUIRES driver nvs_flash esp_wifi esp_netif esp_event
-                  esp_http_server esp_adc esp_hw_support
-                  app_update spi_flash esp_partition esp_timer lwip
-)
+    idf_component_register(
+        SRCS ${MOINK_DESK_SRCS}
+        INCLUDE_DIRS "."
+        PRIV_REQUIRES driver nvs_flash esp_adc esp_hw_support
+                      app_update spi_flash esp_partition esp_timer bt
+    )
 
-# PIO 的 ESP-IDF 集成不记录对生成头/版本头的隐式依赖（改了链接仍用旧内容），
-# 故显式声明：改页必触发 main.c 重编；改版本号必触发全部源文件重编。
-set_property(SOURCE main.c APPEND PROPERTY OBJECT_DEPENDS
-             "${CMAKE_CURRENT_SOURCE_DIR}/index_html.h")
-set_property(SOURCE ${MOINK_SRCS} APPEND PROPERTY OBJECT_DEPENDS
-             "${CMAKE_CURRENT_SOURCE_DIR}/version.h")
+    set_property(SOURCE ${MOINK_DESK_SRCS} APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/version.h")
+else()
+    # MoInk 原版完整固件（env:moink）：SoftAP + STA + 内嵌控制页 + 图库 + 看板 + OTA
+    set(MOINK_SRCS
+        "main.c" "epd_drv.c" "settings.c" "netif_ap.c" "captive.c"
+        "ota_web.c" "frame.c" "power.c" "store.c" "net_fetch.c"
+        "rotation.c" "font_bitmap.c" "manual_canvas.c" "fb.c" "ui.c"
+        "netdata.c" "screen.c")
+
+    idf_component_register(
+        SRCS ${MOINK_SRCS}
+        INCLUDE_DIRS "."
+        PRIV_REQUIRES driver nvs_flash esp_wifi esp_netif esp_event
+                      esp_http_server esp_adc esp_hw_support
+                      app_update spi_flash esp_partition esp_timer lwip
+    )
+
+    # PIO 的 ESP-IDF 集成不记录对生成头/版本头的隐式依赖（改了链接仍用旧内容），
+    # 故显式声明：改页必触发 main.c 重编；改版本号必触发全部源文件重编。
+    set_property(SOURCE main.c APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/index_html.h")
+    set_property(SOURCE ${MOINK_SRCS} APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/version.h")
+endif()
 
 # R1.2.0（FB-015）：控制页一律内嵌（唯一真源 = page/index.html），
 # 原有的 MOINK_EMBED_PAGE 逃生开关与占位页已删除 —— 设备必须自带控制页，
