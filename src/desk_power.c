@@ -12,6 +12,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "freertos/task.h"
 
 #include <stdio.h>
@@ -44,6 +45,7 @@ static adc_oneshot_unit_handle_t s_adc = NULL;
 static adc_channel_t s_adc_ch = ADC_CHANNEL_0;
 static uint8_t s_wake_pin = 1;
 static volatile int s_busy = 0;
+static portMUX_TYPE s_busy_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static bool s_usb_pwr = false;
 static uint8_t s_usb_hits = 0;
@@ -319,9 +321,27 @@ int desk_power_battery_mv(void)
     return med;
 }
 
-void desk_power_busy_begin(void) { s_busy++; }
-void desk_power_busy_end(void)   { if (s_busy > 0) s_busy--; }
-bool desk_power_is_busy(void)    { return s_busy > 0; }
+void desk_power_busy_begin(void)
+{
+    portENTER_CRITICAL(&s_busy_mux);
+    s_busy++;
+    portEXIT_CRITICAL(&s_busy_mux);
+}
+
+void desk_power_busy_end(void)
+{
+    portENTER_CRITICAL(&s_busy_mux);
+    if (s_busy > 0) s_busy--;
+    portEXIT_CRITICAL(&s_busy_mux);
+}
+
+bool desk_power_is_busy(void)
+{
+    portENTER_CRITICAL(&s_busy_mux);
+    bool b = (s_busy > 0);
+    portEXIT_CRITICAL(&s_busy_mux);
+    return b;
+}
 
 void desk_power_restart(void)
 {

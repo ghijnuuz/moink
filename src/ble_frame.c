@@ -1,22 +1,23 @@
 #include "ble_frame.h"
+#include "desk_cmd.h"
 #include "desk_frame.h"
 #include "desk_power.h"
-#include "epd_drv.h"
-#include "settings.h"
-#include "usb_frame.h"
-#include "version.h"
+#include "desk_wallpaper.h"
+#include "store.h"
 
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
 #include "host/ble_att.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
 #include "host/ble_hs.h"
 #include "host/ble_sm.h"
 #include "host/ble_store.h"
-#include "host/ble_uuid.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -27,20 +28,19 @@
 #include <stdio.h>
 #include <string.h>
 
+extern void ble_store_config_init(void);
+
 static const char *TAG = "ble_frame";
 
-/* NimBLE NVS 持久化绑定存储初始化（由 bt 组件提供） */
-void ble_store_config_init(void);
+#define BLE_NVS_NS      "desk_ble"
+#define BLE_NVS_KEY_PIN "pin"
 
-#define BLE_NVS_NS       "desk_ble"
-#define BLE_NVS_KEY_PIN  "pin"
-
-/* UUIDs in NimBLE little-endian order:
- *   Service: 6d6f696e-6b00-4000-8000-000000000001
- *   INFO:    6d6f696e-6b00-4000-8000-000000000002
- *   CTRL:    6d6f696e-6b00-4000-8000-000000000003
- *   DATA:    6d6f696e-6b00-4000-8000-000000000004
- *   STATUS:  6d6f696e-6b00-4000-8000-000000000005
+/* 自定义 128-bit UUID（小端序存储）：
+ * Service : 6d6f696e-6b00-4000-8000-000000000001 ("moink")
+ * INFO    : 6d6f696e-6b00-4000-8000-000000000002 (Read, Encrypted)
+ * CTRL    : 6d6f696e-6b00-4000-8000-000000000003 (Write, Encrypted)
+ * DATA    : 6d6f696e-6b00-4000-8000-000000000004 (WriteWithoutResponse|Write, Encrypted)
+ * STATUS  : 6d6f696e-6b00-4000-8000-000000000005 (Notify)
  */
 static const ble_uuid128_t UUID_SVC = BLE_UUID128_INIT(
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
@@ -58,28 +58,47 @@ static const ble_uuid128_t UUID_CHR_STATUS = BLE_UUID128_INIT(
     0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
     0x00, 0x40, 0x00, 0x6b, 0x6e, 0x69, 0x6f, 0x6d);
 
-#define BLE_CMD_PING     'P'
-#define BLE_CMD_FRAME    'F'
-#define BLE_CMD_ABORT    'A'
-#define BLE_CMD_CONFIG   'C'
-#define BLE_CMD_CLEAR    'K'
-#define BLE_CMD_REBOOT   'R'
-#define BLE_CMD_BLESEC   'B'
-#define BLE_ARG_KEEP     0xFF
-
 #define BLE_PREFERRED_MTU 256
 #define BLE_PKT_MAX       516
+
+typedef struct {
+    uint16_t conn_handle;
+    uint32_t conn_gen;
+} ble_conn_target_t;
+
+typedef struct {
+    uint16_t conn_handle;
+    uint32_t conn_gen;
+    char line[384];
+} ble_async_reply_t;
+
+/* 静态 FreeRTOS 队列 + 常驻 NPL 事件：零运行时分配失败，零 NPL 事件池泄漏 */
+#define BLE_REPLY_Q_LEN 4
+static struct ble_npl_event s_reply_ev;
+static StaticQueue_t s_reply_q_struct;
+static uint8_t s_reply_q_storage[BLE_REPLY_Q_LEN * sizeof(ble_async_reply_t)];
+static QueueHandle_t s_reply_q = NULL;
+
+static ble_conn_target_t s_save_target;
+static ble_conn_target_t s_reboot_target;
 
 static uint8_t  s_own_addr_type = BLE_OWN_ADDR_PUBLIC;
 static char     s_dev_name[20]  = "MoInk-DESK";
 static uint16_t s_conn_handle   = BLE_HS_CONN_HANDLE_NONE;
+static uint32_t s_conn_gen      = 0;
 static uint16_t s_status_handle = 0;
 static bool     s_notify_en     = false;
 static uint16_t s_mtu           = 23;
 static uint32_t s_ble_pin       = BLE_PIN_NONE;   /* BLE_PIN_NONE=模式A，0..999999=模式B */
+static volatile bool s_unpair_pending = false;
+static volatile bool s_reboot_pending = false;
 
 /* 正在进行的 BLE 流式收帧状态（仅 NimBLE host 任务读写；跨任务取消走 desk_frame_abort_owner） */
 static uint32_t s_rx_gen        = 0;
+static uint16_t s_rx_conn_h     = BLE_HS_CONN_HANDLE_NONE;
+static uint32_t s_rx_conn_gen   = 0;
+static bool     s_rx_save_wp    = false;
+static bool     s_rx_show_wp    = false;
 static uint16_t s_rx_w          = 0;
 static uint16_t s_rx_h          = 0;
 static uint32_t s_rx_len        = 0;
@@ -125,32 +144,23 @@ static bool s_nimble_ready = false;
 
 static void ble_apply_sm_cfg(void)
 {
-    /* ★ 单机绑定锁定：未绑定(0台)时允许新绑定；已绑定(>=1台)后关闭 sm_bonding，
-       已绑定主机仍凭 NVS 中 LTK/IRK 正常加密重连，陌生设备即使发起新配对也无法落盘绑定，
-       并会在 ENC_CHANGE 中因 bonded==0 被立即踢断。 */
     int bonded = s_nimble_ready ? ble_frame_bonded_count() : 0;
-    ble_hs_cfg.sm_bonding = (bonded == 0) ? 1 : 0;
+    ble_hs_cfg.sm_bonding = (bonded == 0 && !desk_frame_is_quiescing()) ? 1 : 0;
     ble_hs_cfg.sm_sc = 1;
-    /* 交换 ENC + ID（IRK），确保 macOS 随机地址(RPA)重连时能正确识别已绑定主机 */
     ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
     if (s_ble_pin <= 999999u) {
-        /* 模式 B：6 位固定配对码 + MITM 校验 + LE SC Only (Security Mode 1 Level 4) */
         ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_ONLY;
         ble_hs_cfg.sm_mitm = 1;
         ble_hs_cfg.sm_sc_only = 1;
     } else {
-        /* 模式 A（默认）：Just Works 免码配对 + LE Secure Connections (ECDH P-256 + AES-128)
-         * 注：sm_sc_only=0 仅放开 authenticated 要求，CONFIG_BT_NIMBLE_SM_LEGACY=n 仍禁用旧版配对 */
         ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
         ble_hs_cfg.sm_mitm = 0;
         ble_hs_cfg.sm_sc_only = 0;
     }
 }
 
-/* ★ 绑定锁核心：当 MAX_BONDS(1) 已满时，绝不淘汰已有绑定（与默认 status_rr 相反），
-   直接返回 BLE_HS_ENOMEM 拒绝陌生设备覆盖当前已绑定的 Mac。 */
 static int ble_store_status_lock_cb(struct ble_store_status_event *event, void *arg)
 {
     (void)arg;
@@ -194,9 +204,6 @@ static void ble_rx_abort_if_active(void)
 
 static void ble_disconnect_active(void)
 {
-    /* ★ 跨任务安全（可被 USB 任务或延迟解绑任务调用）：
-       不直接碰 NimBLE 任务私有的 s_rx_gen，先通过状态机安全释放 BLE 占用的帧缓冲，
-       再终止连接；BLE_GAP_EVENT_DISCONNECT 回调会在 NimBLE 自身任务里清理 s_rx_gen。 */
     desk_frame_abort_owner(DESK_OWNER_BLE);
     uint16_t ch = s_conn_handle;
     if (ch != BLE_HS_CONN_HANDLE_NONE) {
@@ -218,9 +225,7 @@ int ble_frame_set_pin(uint32_t pin)
     if (ble_nvs_save_pin(pin) != 0) return -1;
     s_ble_pin = pin;
     ble_apply_sm_cfg();
-    /* 切换安全等级后清除旧绑定，强制使用新 6 位 PIN 重新 MITM 配对 */
-    ble_frame_unpair();
-    return 0;
+    return (ble_frame_unpair() == 0) ? 0 : -2;
 }
 
 int ble_frame_clear_pin(void)
@@ -228,79 +233,180 @@ int ble_frame_clear_pin(void)
     if (ble_nvs_save_pin(BLE_PIN_NONE) != 0) return -1;
     s_ble_pin = BLE_PIN_NONE;
     ble_apply_sm_cfg();
-    ble_frame_unpair();
+    return (ble_frame_unpair() == 0) ? 0 : -2;
+}
+
+int ble_frame_factory_reset(void)
+{
+    /* PIN 擦除失败立刻中止，避免失败后顺手清掉已有绑定 */
+    uint32_t old_pin = s_ble_pin;
+    if (ble_nvs_save_pin(BLE_PIN_NONE) != 0) {
+        return -1;
+    }
+    ble_disconnect_active();
+    int rc_clr = ble_store_clear();
+    if (rc_clr != 0) {
+        if (old_pin <= 999999u) {
+            (void)ble_nvs_save_pin(old_pin);
+        }
+        ble_apply_sm_cfg();
+        return -1;
+    }
+    s_ble_pin = BLE_PIN_NONE;
+    ble_apply_sm_cfg();
     return 0;
 }
 
-void ble_frame_factory_reset(void)
+/* ---------------- 协议通知（仅在 NimBLE host 任务上执行，按 MTU-3 分片防截断） ---------------- */
+
+static int ble_chunk_max(void)
 {
-    ble_nvs_save_pin(BLE_PIN_NONE);
-    s_ble_pin = BLE_PIN_NONE;
-    ble_apply_sm_cfg();
-    ble_store_clear();
+    int chunk_max = (s_mtu > 5) ? (int)(s_mtu - 5) : 18;
+    if (chunk_max > BLE_PKT_MAX - 2) chunk_max = BLE_PKT_MAX - 2;
+    return chunk_max;
 }
 
-/* ---------------- 协议处理 ---------------- */
-
-static int format_status_line(char *out, size_t cap)
+/* 必须在 nimble_host_task 中调用：按 ATT Notify 上限 (s_mtu - 3) 顺序分片发送，
+   确保即使在最小合法 MTU=23（每片 20 B）下完整 '\n' 结尾行也不会被 NimBLE 截断。 */
+static void ble_notify_raw(void *ctx, const char *line)
 {
-    const moink_settings_t *st = settings_get();
-    uint16_t chunk_max = (s_mtu > 5) ? (uint16_t)(s_mtu - 5) : 18;
-    if (chunk_max > BLE_PKT_MAX - 2) chunk_max = BLE_PKT_MAX - 2;
-    return snprintf(
-        out, cap,
-        "MOINK_USB PONG ver=%s-desk api=%d panel=%s preset=%u vrot=%u disp=%d disp_err=%d "
-        "bat_mv=%d heap=%u usb=%d ble=1 ble_sec=%s bonded=%d mtu=%u",
-        MOINK_VERSION,
-        MOINK_API_VERSION,
-        epd_panel_name((epd_panel_t)st->panel),
-        (unsigned)st->gpio_preset,
-        (unsigned)st->vrot,
-        desk_frame_busy() ? 1 : 0,
-        desk_frame_last_error(),
-        desk_power_battery_mv(),
-        (unsigned)esp_get_free_heap_size(),
-        usb_frame_host_connected() ? 1 : 0,
-        ble_frame_pin_enabled() ? "pin" : "just_works",
-        ble_frame_bonded_count(),
-        (unsigned)chunk_max
-    );
+    (void)ctx;
+    if (!line || !line[0]) return;
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_notify_en || s_status_handle == 0) {
+        return;
+    }
+    size_t total = strlen(line);
+    size_t max_piece = (s_mtu > 3) ? (size_t)(s_mtu - 3) : 20u;
+    if (max_piece < 20u) max_piece = 20u;
+
+    size_t off = 0;
+    while (off < total) {
+        size_t chunk = total - off;
+        if (chunk > max_piece) chunk = max_piece;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(line + off, (uint16_t)chunk);
+        if (!om) {
+            ESP_LOGW(TAG, "ble_notify_raw: mbuf alloc failed at %u/%u",
+                     (unsigned)off, (unsigned)total);
+            return;
+        }
+        int rc = ble_gatts_notify_custom(s_conn_handle, s_status_handle, om);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "ble_gatts_notify_custom rc=%d at %u/%u",
+                     rc, (unsigned)off, (unsigned)total);
+            return;
+        }
+        off += chunk;
+    }
 }
 
 static void ble_notifyf(const char *fmt, ...)
 {
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_notify_en) return;
-    if (!ble_peer_authorized(s_conn_handle)) return;
-
-    char line[224];
+    char buf[384];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1);
+    if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 1] = '\0';
+    ble_notify_raw(NULL, buf);
+}
 
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(line, (uint16_t)n);
-    if (!om) return;
-    int rc = ble_gatts_notify_custom(s_conn_handle, s_status_handle, om);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "notify rc=%d", rc);
+/* 在 nimble_host_task 上排空静态队列并复核 (conn_handle, conn_gen) + 授权后再发 Notify */
+static void ble_async_reply_ev_cb(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (!s_reply_q) return;
+    ble_async_reply_t msg;
+    while (xQueueReceive(s_reply_q, &msg, 0) == pdTRUE) {
+        if (s_conn_handle != msg.conn_handle || s_conn_gen != msg.conn_gen) {
+            ESP_LOGW(TAG, "dropping stale async BLE reply (gen %lu != %lu)",
+                     (unsigned long)msg.conn_gen, (unsigned long)s_conn_gen);
+            continue;
+        }
+        if (!ble_peer_authorized(msg.conn_handle)) {
+            continue;
+        }
+        ble_notify_raw(NULL, msg.line);
     }
 }
 
+/* 从任意工作任务安全切回 nimble_host_task 发送目标会话回复 */
+static void ble_post_reply_for_target(uint16_t conn_handle, uint32_t conn_gen,
+                                      const char *fmt, ...)
+{
+    if (!s_nimble_ready || !s_reply_q) return;
+    struct ble_npl_eventq *evq = nimble_port_get_dflt_eventq();
+    if (!evq) return;
+
+    ble_async_reply_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.conn_handle = conn_handle;
+    msg.conn_gen = conn_gen;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(msg.line, sizeof(msg.line), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(msg.line)) msg.line[sizeof(msg.line) - 1] = '\0';
+
+    if (xQueueSend(s_reply_q, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
+        ble_npl_eventq_put(evq, &s_reply_ev);
+    } else {
+        ESP_LOGW(TAG, "BLE async reply queue full, dropping message");
+    }
+}
+
+/* frame_task 完成异步存壁纸后的回调：切回 nimble_host_task 发 Notify */
+static void ble_on_wallpaper_saved(void *ctx, int rc, int slot, int wp_cnt,
+                                   uint32_t payload_len, uint16_t crc,
+                                   bool shown)
+{
+    const ble_conn_target_t *tgt = (const ble_conn_target_t *)ctx;
+    if (!tgt) return;
+    uint16_t ch = tgt->conn_handle;
+    uint32_t cg = tgt->conn_gen;
+
+    if (rc == STORE_ERR_FULL) {
+        ble_post_reply_for_target(ch, cg, "MOINK_USB ERR store_full\n");
+    } else if (rc != 0) {
+        ble_post_reply_for_target(ch, cg, "MOINK_USB ERR flash\n");
+    } else {
+        ble_post_reply_for_target(
+            ch, cg,
+            "MOINK_USB OK slot=%d wp_cnt=%d show=%d bytes=%lu crc=%04X\n",
+            slot, wp_cnt, shown ? 1 : 0, (unsigned long)payload_len, (unsigned)crc);
+    }
+}
+
+/* 等待在途 Flash/NVS 提交完成再回复 OK rebooting；超时或忙则回 ERR busy */
 static void ble_reboot_task(void *arg)
 {
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(350));
+    const ble_conn_target_t *req = (const ble_conn_target_t *)arg;
+    uint16_t ch = req->conn_handle;
+    uint32_t cg = req->conn_gen;
+
+    if (!desk_frame_begin_quiesce(5000, false)) {
+        ESP_LOGE(TAG, "BLE reboot aborted: quiesce busy or timed out");
+        s_reboot_pending = false;
+        ble_post_reply_for_target(ch, cg, "MOINK_USB ERR busy\n");
+        vTaskDelete(NULL);
+        return;
+    }
+    ble_post_reply_for_target(ch, cg, "MOINK_USB OK rebooting\n");
+    vTaskDelay(pdMS_TO_TICKS(250));
     desk_power_restart();
+    s_reboot_pending = false;
     vTaskDelete(NULL);
 }
 
+/* 由 DESK_CMD_BLESEC 预登记并移交 nvs_write 所有权：整个延迟与解绑提交期间均阻塞停机 */
 static void ble_unpair_delay_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(250));
     ble_frame_unpair();
+    s_unpair_pending = false;
+    desk_frame_nvs_write_end();
     vTaskDelete(NULL);
 }
 
@@ -315,23 +421,24 @@ static void handle_ctrl_cmd(const uint8_t *buf, uint16_t len)
     uint8_t a0 = buf[5], a1 = buf[6], a2 = buf[7];
 
     switch (cmd) {
-    case BLE_CMD_PING: {
-        char info[224];
-        format_status_line(info, sizeof(info));
-        ble_notifyf("%s\n", info);
+    case DESK_CMD_PING:
+        desk_cmd_handle_ping(ble_notify_raw, NULL, a0, ble_chunk_max());
         break;
-    }
-    case BLE_CMD_ABORT:
+
+    case DESK_CMD_ABORT:
         ble_rx_abort_if_active();
         ble_notifyf("MOINK_USB OK aborted\n");
         break;
 
-    case BLE_CMD_FRAME: {
+    case DESK_CMD_FRAME: {
         if (len < 8 + DESK_FRAME_HDR_LEN) {
             ble_notifyf("MOINK_USB ERR bad_header\n");
             return;
         }
         ble_rx_abort_if_active();
+
+        bool save_wp = (a0 == 1);
+        bool show_wp = (a1 != 0);
 
         const uint8_t *hdr = buf + 8;
         uint16_t w = 0, h = 0, crc_h = 0;
@@ -339,6 +446,14 @@ static void handle_ctrl_cmd(const uint8_t *buf, uint16_t len)
         if (desk_frame_parse_hdr(hdr, &w, &h, &plen, &crc_h) != 0) {
             ble_notifyf("MOINK_USB ERR bad_header\n");
             return;
+        }
+        if (save_wp) {
+            int cnt = 0;
+            store_meta_get(&cnt, NULL);
+            if (store_slots() <= 0 || cnt >= store_slots()) {
+                ble_notifyf("MOINK_USB ERR store_full\n");
+                return;
+            }
         }
         uint32_t gen = desk_frame_blob_begin(DESK_OWNER_BLE, (size_t)(DESK_FRAME_HDR_LEN + plen), 250);
         if (gen == 0) {
@@ -352,6 +467,10 @@ static void handle_ctrl_cmd(const uint8_t *buf, uint16_t len)
         }
 
         s_rx_gen        = gen;
+        s_rx_conn_h     = s_conn_handle;
+        s_rx_conn_gen   = s_conn_gen;
+        s_rx_save_wp    = save_wp;
+        s_rx_show_wp    = show_wp;
         s_rx_w          = w;
         s_rx_h          = h;
         s_rx_len        = plen;
@@ -360,105 +479,94 @@ static void handle_ctrl_cmd(const uint8_t *buf, uint16_t len)
         s_rx_crc        = 0xFFFF;
         s_rx_seq        = 0;
 
-        uint16_t chunk_max = (s_mtu > 5) ? (uint16_t)(s_mtu - 5) : 18;
-        if (chunk_max > BLE_PKT_MAX - 2) chunk_max = BLE_PKT_MAX - 2;
-        ble_notifyf("MOINK_USB READY mtu=%u\n", (unsigned)chunk_max);
+        ble_notifyf("MOINK_USB READY mtu=%d\n", ble_chunk_max());
         break;
     }
 
-    case BLE_CMD_CONFIG: {
-        const moink_settings_t *st = settings_get();
-        bool reboot_needed = false;
-
-        if (a0 == 0xFE) {
-            settings_set_setup_done(1);
-        } else if (a0 != BLE_ARG_KEEP) {
-            uint8_t panel = a0 & 0x7F;
-            if (panel >= EPD_PANEL_COUNT) {
-                ble_notifyf("MOINK_USB ERR bad_panel\n");
-                return;
-            }
-            settings_set_panel(panel);
-            epd_set_panel((epd_panel_t)panel);
-            if (a0 & 0x80) settings_set_setup_done(1);
-        }
-        if (a1 != BLE_ARG_KEEP) {
-            uint8_t vrot = a1 ? 1 : 0;
-            settings_set_vrot(vrot);
-            epd_set_vrot(vrot != 0);
-        }
-        if (a2 != BLE_ARG_KEEP) {
-            if (a2 >= GPIO_PRESET_NPRESET) {
-                ble_notifyf("MOINK_USB ERR bad_preset\n");
-                return;
-            }
-            if (a2 != st->gpio_preset) reboot_needed = true;
-            settings_set_gpio(a2, NULL);
-            if (a2 == GPIO_PRESET_LINE) desk_power_usb_monitor_start();
-        }
-        st = settings_get();
-        ble_notifyf("MOINK_USB OK panel=%s vrot=%u preset=%u reboot_needed=%d\n",
-                    epd_panel_name((epd_panel_t)st->panel),
-                    (unsigned)st->vrot,
-                    (unsigned)st->gpio_preset,
-                    reboot_needed ? 1 : 0);
+    case DESK_CMD_CONFIG:
+        desk_cmd_handle_config(ble_notify_raw, NULL, a0, a1, a2);
         break;
-    }
 
-    case BLE_CMD_BLESEC: {
-        /* 仅已认证连接可执行：0=切模式A(免码), 1=切模式B(6位PIN+4B大端), 2=清除绑定 */
+    case DESK_CMD_BLESEC: {
+        if (a0 > 2) {
+            ble_notifyf("MOINK_USB ERR bad_subcmd\n");
+            break;
+        }
+        uint32_t new_pin = s_ble_pin;
+        bool pin_changed = false;
         if (a0 == 0) {
-            if (ble_nvs_save_pin(BLE_PIN_NONE) != 0) {
-                ble_notifyf("MOINK_USB ERR nvs\n");
-                return;
-            }
-            s_ble_pin = BLE_PIN_NONE;
-            ble_apply_sm_cfg();
-            ble_notifyf("MOINK_USB OK ble_sec=just_works bonded=0\n");
-            xTaskCreate(ble_unpair_delay_task, "ble_unp", 2048, NULL, 5, NULL);
+            new_pin = BLE_PIN_NONE;
+            pin_changed = true;
         } else if (a0 == 1) {
             if (len < 12) {
                 ble_notifyf("MOINK_USB ERR bad_pin\n");
                 return;
             }
-            uint32_t pin = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) |
-                           ((uint32_t)buf[10] << 8) | buf[11];
-            if (pin > 999999u) {
+            new_pin = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) |
+                      ((uint32_t)buf[10] << 8) | buf[11];
+            if (new_pin > 999999u) {
                 ble_notifyf("MOINK_USB ERR bad_pin\n");
                 return;
             }
-            if (ble_nvs_save_pin(pin) != 0) {
-                ble_notifyf("MOINK_USB ERR nvs\n");
-                return;
-            }
-            /* 先在当前（可能为模式 A 的）已认证链路上发回 OK，再切换 s_ble_pin 严格门槛 */
-            ble_notifyf("MOINK_USB OK ble_sec=pin bonded=0\n");
-            s_ble_pin = pin;
+            pin_changed = true;
+        }
+
+        if (s_unpair_pending || !desk_frame_nvs_write_begin()) {
+            ble_notifyf("MOINK_USB ERR busy\n");
+            break;
+        }
+
+        uint32_t old_pin = s_ble_pin;
+        if (pin_changed && ble_nvs_save_pin(new_pin) != 0) {
+            desk_frame_nvs_write_end();
+            ble_notifyf("MOINK_USB ERR nvs\n");
+            return;
+        }
+
+        s_unpair_pending = true;
+        if (xTaskCreate(ble_unpair_delay_task, "ble_unp", 3584, NULL, 5, NULL) != pdPASS) {
+            s_unpair_pending = false;
+            if (pin_changed) (void)ble_nvs_save_pin(old_pin);
+            desk_frame_nvs_write_end();
+            ble_notifyf("MOINK_USB ERR oom\n");
+            return;
+        }
+
+        ble_notifyf("MOINK_USB OK ble_sec=%s bonded=%d pending=1\n",
+                    (new_pin <= 999999u) ? "pin" : "just_works",
+                    ble_frame_bonded_count());
+        if (pin_changed) {
+            s_ble_pin = new_pin;
             ble_apply_sm_cfg();
-            xTaskCreate(ble_unpair_delay_task, "ble_unp", 2048, NULL, 5, NULL);
-        } else if (a0 == 2) {
-            ble_notifyf("MOINK_USB OK ble_sec=%s bonded=0\n",
-                        ble_frame_pin_enabled() ? "pin" : "just_works");
-            xTaskCreate(ble_unpair_delay_task, "ble_unp", 2048, NULL, 5, NULL);
-        } else {
-            ble_notifyf("MOINK_USB ERR bad_subcmd\n");
         }
         break;
     }
 
-    case BLE_CMD_CLEAR: {
-        int cycles = (a0 >= 1 && a0 <= 4) ? (int)a0 : 2;
-        int r = desk_frame_clear_async(cycles);
-        if (r == -1)      ble_notifyf("MOINK_USB ERR busy\n");
-        else if (r != 0)  ble_notifyf("MOINK_USB ERR oom\n");
-        else              ble_notifyf("MOINK_USB OK clearing cycles=%d\n", cycles);
+    case DESK_CMD_WALLPAPER:
+        desk_cmd_handle_wallpaper(
+            ble_notify_raw, NULL, a0, a1, a2,
+            (len > 8) ? (buf + 8) : NULL,
+            (len > 8) ? (size_t)(len - 8) : 0
+        );
         break;
-    }
 
-    case BLE_CMD_REBOOT:
+    case DESK_CMD_CLEAR:
+        desk_cmd_handle_clear(ble_notify_raw, NULL, a0);
+        break;
+
+    case DESK_CMD_REBOOT:
         ble_rx_abort_if_active();
-        ble_notifyf("MOINK_USB OK rebooting\n");
-        xTaskCreate(ble_reboot_task, "ble_rst", 2048, NULL, 5, NULL);
+        if (s_reboot_pending) {
+            ble_notifyf("MOINK_USB ERR busy\n");
+            break;
+        }
+        s_reboot_target.conn_handle = s_conn_handle;
+        s_reboot_target.conn_gen = s_conn_gen;
+        s_reboot_pending = true;
+        if (xTaskCreate(ble_reboot_task, "ble_rst", 3584, &s_reboot_target, 5, NULL) != pdPASS) {
+            s_reboot_pending = false;
+            ble_notifyf("MOINK_USB ERR oom\n");
+        }
         break;
 
     default:
@@ -504,11 +612,28 @@ static int handle_data_chunk(const uint8_t *buf, uint16_t len)
 
     if (s_rx_off == s_rx_len) {
         uint32_t gen = s_rx_gen;
+        uint16_t ch = s_rx_conn_h;
+        uint32_t cg = s_rx_conn_gen;
+        bool save_wp = s_rx_save_wp;
+        bool show_wp = s_rx_show_wp;
         s_rx_gen = 0;
+        s_rx_save_wp = false;
+        s_rx_show_wp = false;
         if (s_rx_crc != s_rx_expect_crc) {
             desk_frame_blob_abort(gen);
             ble_notifyf("MOINK_USB ERR crc got=%04X want=%04X\n",
                         (unsigned)s_rx_crc, (unsigned)s_rx_expect_crc);
+            return 0;
+        }
+        if (save_wp) {
+            s_save_target.conn_handle = ch;
+            s_save_target.conn_gen = cg;
+            if (desk_frame_blob_save_wallpaper_async(gen, s_rx_w, s_rx_h,
+                                                     show_wp, s_rx_crc,
+                                                     ble_on_wallpaper_saved, &s_save_target) != 0) {
+                desk_frame_blob_abort(gen);
+                ble_notifyf("MOINK_USB ERR flash\n");
+            }
             return 0;
         }
         if (desk_frame_blob_commit_async(gen, s_rx_w, s_rx_h) != 0) {
@@ -526,7 +651,6 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     (void)attr_handle;
-    /* ★ 强制检查链路已完成 AES-128 加密 + 单机绑定（模式 B 额外要求 MITM 认证） */
     if (!ble_peer_authorized(conn_handle)) {
         return BLE_ATT_ERR_INSUFFICIENT_ENC;
     }
@@ -534,8 +658,8 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     int which = (int)(intptr_t)arg;
 
     if (which == 1 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        char info[224];
-        int n = format_status_line(info, sizeof(info));
+        char info[384];
+        int n = desk_cmd_format_status(info, sizeof(info), ble_chunk_max());
         if (n < 0) n = 0;
         return os_mbuf_append(ctxt->om, info, (uint16_t)n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
@@ -603,7 +727,14 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (ev->connect.status == 0) {
+            if (desk_frame_is_quiescing()) {
+                ESP_LOGW(TAG, "quiescing: rejecting incoming BLE connect (handle=%u)",
+                         (unsigned)ev->connect.conn_handle);
+                ble_gap_terminate(ev->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                return 0;
+            }
             s_conn_handle = ev->connect.conn_handle;
+            s_conn_gen++;
             s_notify_en = false;
             s_mtu = 23;
             struct ble_gap_upd_params up = {
@@ -613,8 +744,9 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
                 .supervision_timeout = 400,
             };
             ble_gap_update_params(s_conn_handle, &up);
-            /* 主动发起安全加密/配对（已绑定主机直接恢复 AES-128；未绑定按模式 A/B 配对） */
-            ble_gap_security_initiate(s_conn_handle);
+            if (ble_gap_security_initiate(s_conn_handle) != 0) {
+                ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            }
         } else {
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             ble_start_adv();
@@ -623,11 +755,9 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
 
     case BLE_GAP_EVENT_ENC_CHANGE:
         if (ev->enc_change.status != 0 || !ble_peer_authorized(ev->enc_change.conn_handle)) {
-            /* 加密失败、未绑定成功（例如已锁死 1 台主机）或模式 B 缺 MITM 认证：立即断开 */
             ESP_LOGW(TAG, "enc_change rejected (status=%d), terminating", ev->enc_change.status);
             ble_gap_terminate(ev->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         } else {
-            /* 首次绑定成功后立即刷新 sm_bonding=0 锁死绑定表 */
             ble_apply_sm_cfg();
         }
         return 0;
@@ -642,12 +772,12 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING:
-        /* 禁止静默重配（防降级覆盖）；换机或重配请先执行 --ble-unpair 或 20s 恢复出厂 */
         return BLE_GAP_REPEAT_PAIRING_IGNORE;
 
     case BLE_GAP_EVENT_DISCONNECT:
         ble_rx_abort_if_active();
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        s_conn_gen++;
         s_notify_en = false;
         s_mtu = 23;
         ble_start_adv();
@@ -676,6 +806,9 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
 
 static void ble_start_adv(void)
 {
+    if (desk_frame_is_quiescing()) {
+        return;
+    }
     struct ble_hs_adv_fields fields;
     memset(&fields, 0, sizeof(fields));
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
@@ -712,6 +845,9 @@ static void ble_on_reset(int reason)
 {
     ESP_LOGE(TAG, "NimBLE reset reason=%d", reason);
     ble_rx_abort_if_active();
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_conn_gen++;
+    s_notify_en = false;
 }
 
 static void ble_on_sync(void)
@@ -719,12 +855,8 @@ static void ble_on_sync(void)
     if (ble_hs_util_ensure_addr(0) != 0) return;
     if (ble_hs_id_infer_auto(0, &s_own_addr_type) != 0) return;
 
-    uint8_t addr[6] = {0};
-    if (ble_hs_id_copy_addr(s_own_addr_type, addr, NULL) == 0) {
-        snprintf(s_dev_name, sizeof(s_dev_name), "MoInk-%02X%02X",
-                 (unsigned)addr[1], (unsigned)addr[0]);
-        ble_svc_gap_device_name_set(s_dev_name);
-    }
+    snprintf(s_dev_name, sizeof(s_dev_name), "MoInk-%s", desk_cmd_device_id());
+    ble_svc_gap_device_name_set(s_dev_name);
     ble_start_adv();
 }
 
@@ -766,6 +898,15 @@ void ble_frame_start(void)
     }
 
     ble_store_config_init();
+    if (!s_reply_q) {
+        s_reply_q = xQueueCreateStatic(
+            BLE_REPLY_Q_LEN, sizeof(ble_async_reply_t), s_reply_q_storage, &s_reply_q_struct);
+        if (!s_reply_q) {
+            ESP_LOGE(TAG, "BLE static reply queue init failed");
+            return;
+        }
+        ble_npl_event_init(&s_reply_ev, ble_async_reply_ev_cb, NULL);
+    }
     s_nimble_ready = true;
     ble_apply_sm_cfg();
     ble_svc_gap_device_name_set(s_dev_name);

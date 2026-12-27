@@ -33,7 +33,7 @@ int  ble_frame_clear_pin(void);
 /* 仅清除当前绑定（保持当前模式 A/B 不变，用于换绑新 Mac）。成功返回 0。 */
 int  ble_frame_unpair(void);
 
-/* 恢复出厂：清除绑定并回到默认模式 A。 */
-void ble_frame_factory_reset(void);
+/* 恢复出厂：清除绑定与 PIN 并返回结果（0=成功，-1=失败）。 */
+int  ble_frame_factory_reset(void);
 
 #endif /* MOINK_BLE_FRAME_H */

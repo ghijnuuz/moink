@@ -4,7 +4,8 @@ if(CONFIG_BT_NIMBLE_ENABLED)
     # MoInk Desk 精简版（env:moink_desk）：USB + BLE 5.0 双通道，无 Wi-Fi / 网页 / 看板
     set(MOINK_DESK_SRCS
         "main_desk.c" "epd_drv.c" "settings.c" "store.c"
-        "desk_power.c" "desk_frame.c" "usb_frame.c" "ble_frame.c")
+        "desk_power.c" "desk_frame.c" "desk_wallpaper.c" "desk_cmd.c"
+        "usb_frame.c" "ble_frame.c")
 
     idf_component_register(
         SRCS ${MOINK_DESK_SRCS}

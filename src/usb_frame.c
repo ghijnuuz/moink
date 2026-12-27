@@ -1,15 +1,14 @@
 #include "usb_frame.h"
 #include "ble_frame.h"
+#include "desk_cmd.h"
 #include "desk_frame.h"
 #include "desk_power.h"
-#include "epd_drv.h"
-#include "settings.h"
-#include "version.h"
+#include "desk_wallpaper.h"
+#include "store.h"
 
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_log.h"
-#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,34 +19,32 @@
 
 static const char *TAG = "usb_frame";
 
-#define USB_CMD_PING     'P'
-#define USB_CMD_FRAME    'F'
-#define USB_CMD_CONFIG   'C'
-#define USB_CMD_CLEAR    'K'
-#define USB_CMD_REBOOT   'R'
-#define USB_CMD_BLESEC   'B'
-#define USB_ARG_KEEP     0xFF
+#define USB_RX_RING_SZ    4096
+#define USB_TX_RING_SZ    1024
+#define USB_TASK_STACK    4096
+#define USB_HDR_WAIT_MS   3000
+#define USB_DATA_IDLE_MS  12000
 
-#define USB_RX_RING_SZ   4096
-#define USB_TX_RING_SZ   512
-#define USB_TASK_STACK   4096
-#define USB_HDR_WAIT_MS  2000
-#define USB_DATA_IDLE_MS 5000
+static bool    s_started = false;
+static uint8_t s_rx_buf[1024];
 
-static bool s_started = false;
-static uint8_t s_rx_buf[1024] __attribute__((aligned(4)));
+static void usb_reply_raw(void *ctx, const char *s)
+{
+    (void)ctx;
+    if (!s || !s[0]) return;
+    usb_serial_jtag_write_bytes(s, strlen(s), pdMS_TO_TICKS(500));
+}
 
 static void usb_replyf(const char *fmt, ...)
 {
-    char line[192];
+    char buf[384];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1);
-    usb_serial_jtag_write_bytes(line, (size_t)n, pdMS_TO_TICKS(500));
-    usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    usb_serial_jtag_write_bytes(buf, (size_t)n, pdMS_TO_TICKS(500));
 }
 
 static int usb_read_exact(uint8_t *dst, size_t need, uint32_t timeout_ms)
@@ -66,88 +63,16 @@ static int usb_read_exact(uint8_t *dst, size_t need, uint32_t timeout_ms)
     return 0;
 }
 
-static void handle_ping(void)
-{
-    const moink_settings_t *st = settings_get();
-    usb_replyf(
-        "MOINK_USB PONG ver=%s-desk api=%d panel=%s preset=%u vrot=%u disp=%d disp_err=%d "
-        "bat_mv=%d heap=%u usb=%d ble=1 ble_sec=%s bonded=%d\n",
-        MOINK_VERSION,
-        MOINK_API_VERSION,
-        epd_panel_name((epd_panel_t)st->panel),
-        (unsigned)st->gpio_preset,
-        (unsigned)st->vrot,
-        desk_frame_busy() ? 1 : 0,
-        desk_frame_last_error(),
-        desk_power_battery_mv(),
-        (unsigned)esp_get_free_heap_size(),
-        usb_frame_host_connected() ? 1 : 0,
-        ble_frame_pin_enabled() ? "pin" : "just_works",
-        ble_frame_bonded_count()
-    );
-}
-
-static void handle_config(uint8_t a0, uint8_t a1, uint8_t a2)
-{
-    const moink_settings_t *st = settings_get();
-    bool reboot_needed = false;
-
-    if (a0 == 0xFE) {
-        settings_set_setup_done(1);
-    } else if (a0 != USB_ARG_KEEP) {
-        uint8_t panel = a0 & 0x7F;
-        if (panel >= EPD_PANEL_COUNT) {
-            usb_replyf("MOINK_USB ERR bad_panel\n");
-            return;
-        }
-        settings_set_panel(panel);
-        epd_set_panel((epd_panel_t)panel);
-        if (a0 & 0x80) settings_set_setup_done(1);
-    }
-
-    if (a1 != USB_ARG_KEEP) {
-        uint8_t vrot = a1 ? 1 : 0;
-        settings_set_vrot(vrot);
-        epd_set_vrot(vrot != 0);
-    }
-
-    if (a2 != USB_ARG_KEEP) {
-        if (a2 >= GPIO_PRESET_NPRESET) {
-            usb_replyf("MOINK_USB ERR bad_preset\n");
-            return;
-        }
-        if (a2 != st->gpio_preset) reboot_needed = true;
-        settings_set_gpio(a2, NULL);
-        if (a2 == GPIO_PRESET_LINE) desk_power_usb_monitor_start();
-    }
-
-    st = settings_get();
-    usb_replyf(
-        "MOINK_USB OK panel=%s vrot=%u preset=%u reboot_needed=%d\n",
-        epd_panel_name((epd_panel_t)st->panel),
-        (unsigned)st->vrot,
-        (unsigned)st->gpio_preset,
-        reboot_needed ? 1 : 0
-    );
-}
-
-static void handle_clear(uint8_t a0)
-{
-    int cycles = (a0 >= 1 && a0 <= 4) ? (int)a0 : 2;
-    int r = desk_frame_clear_async(cycles);
-    if (r == -1) {
-        usb_replyf("MOINK_USB ERR busy\n");
-    } else if (r != 0) {
-        usb_replyf("MOINK_USB ERR oom\n");
-    } else {
-        usb_replyf("MOINK_USB OK clearing cycles=%d\n", cycles);
-    }
-}
-
 static void handle_blesec(uint8_t subcmd)
 {
     if (subcmd == 0) {
-        if (ble_frame_clear_pin() != 0) {
+        if (!desk_frame_nvs_write_begin()) {
+            usb_replyf("MOINK_USB ERR busy\n");
+            return;
+        }
+        int rc = ble_frame_clear_pin();
+        desk_frame_nvs_write_end();
+        if (rc != 0) {
             usb_replyf("MOINK_USB ERR nvs\n");
             return;
         }
@@ -160,13 +85,32 @@ static void handle_blesec(uint8_t subcmd)
         }
         uint32_t pin = ((uint32_t)pbuf[0] << 24) | ((uint32_t)pbuf[1] << 16) |
                        ((uint32_t)pbuf[2] << 8) | pbuf[3];
-        if (pin > 999999u || ble_frame_set_pin(pin) != 0) {
+        if (pin > 999999u) {
             usb_replyf("MOINK_USB ERR bad_pin\n");
+            return;
+        }
+        if (!desk_frame_nvs_write_begin()) {
+            usb_replyf("MOINK_USB ERR busy\n");
+            return;
+        }
+        int rc = ble_frame_set_pin(pin);
+        desk_frame_nvs_write_end();
+        if (rc != 0) {
+            usb_replyf("MOINK_USB ERR nvs\n");
             return;
         }
         usb_replyf("MOINK_USB OK ble_sec=pin bonded=%d\n", ble_frame_bonded_count());
     } else if (subcmd == 2) {
-        ble_frame_unpair();
+        if (!desk_frame_nvs_write_begin()) {
+            usb_replyf("MOINK_USB ERR busy\n");
+            return;
+        }
+        int rc = ble_frame_unpair();
+        desk_frame_nvs_write_end();
+        if (rc != 0) {
+            usb_replyf("MOINK_USB ERR nvs\n");
+            return;
+        }
         usb_replyf("MOINK_USB OK ble_sec=%s bonded=%d\n",
                    ble_frame_pin_enabled() ? "pin" : "just_works",
                    ble_frame_bonded_count());
@@ -175,15 +119,37 @@ static void handle_blesec(uint8_t subcmd)
     }
 }
 
+static void handle_wallpaper(uint8_t subcmd, uint8_t a1, uint8_t a2)
+{
+    uint8_t args[8];
+    if (subcmd == 0) {
+        if (usb_read_exact(args, sizeof(args), USB_HDR_WAIT_MS) != 0) {
+            usb_replyf("MOINK_USB ERR bad_arg\n");
+            return;
+        }
+        desk_cmd_handle_wallpaper(usb_reply_raw, NULL, subcmd, a1, a2, args, sizeof(args));
+    } else {
+        desk_cmd_handle_wallpaper(usb_reply_raw, NULL, subcmd, a1, a2, NULL, 0);
+    }
+}
+
 static void handle_reboot(void)
 {
+    /* 重启前等待在途 Flash/NVS 提交完成；超时或忙则拒绝重启 */
+    if (!desk_frame_begin_quiesce(5000, false)) {
+        usb_replyf("MOINK_USB ERR busy\n");
+        return;
+    }
     usb_replyf("MOINK_USB OK rebooting\n");
-    vTaskDelay(pdMS_TO_TICKS(250));
+    vTaskDelay(pdMS_TO_TICKS(150));
     desk_power_restart();
 }
 
-static void handle_frame(void)
+static void handle_frame(uint8_t a0, uint8_t a1)
 {
+    bool save_wp = (a0 == 1);
+    bool show_wp = (a1 != 0);
+
     uint8_t hdr[DESK_FRAME_HDR_LEN];
     if (usb_read_exact(hdr, DESK_FRAME_HDR_LEN, USB_HDR_WAIT_MS) != 0) {
         usb_replyf("MOINK_USB ERR hdr_timeout\n");
@@ -195,6 +161,15 @@ static void handle_frame(void)
     if (desk_frame_parse_hdr(hdr, &width, &height, &len, &crc_hdr) != 0) {
         usb_replyf("MOINK_USB ERR bad_header\n");
         return;
+    }
+
+    if (save_wp) {
+        int cnt = 0;
+        store_meta_get(&cnt, NULL);
+        if (store_slots() <= 0 || cnt >= store_slots()) {
+            usb_replyf("MOINK_USB ERR store_full\n");
+            return;
+        }
     }
 
     uint32_t gen = desk_frame_blob_begin(DESK_OWNER_USB, (size_t)(DESK_FRAME_HDR_LEN + len), 250);
@@ -246,6 +221,24 @@ static void handle_frame(void)
         return;
     }
 
+    if (save_wp) {
+        int slot = -1, cnt = 0;
+        bool shown = false;
+        int rc = desk_frame_blob_save_wallpaper(gen, width, height, show_wp,
+                                                &slot, &cnt, &shown);
+        if (rc == STORE_ERR_FULL) {
+            usb_replyf("MOINK_USB ERR store_full\n");
+            return;
+        }
+        if (rc != 0) {
+            usb_replyf("MOINK_USB ERR flash\n");
+            return;
+        }
+        usb_replyf("MOINK_USB OK slot=%d wp_cnt=%d show=%d bytes=%lu crc=%04X\n",
+                   slot, cnt, shown ? 1 : 0, (unsigned long)len, (unsigned)crc);
+        return;
+    }
+
     if (desk_frame_blob_commit_async(gen, width, height) != 0) {
         desk_frame_blob_abort(gen);
         usb_replyf("MOINK_USB ERR commit\n");
@@ -276,12 +269,27 @@ static void usb_rx_task(void *arg)
                     continue;
                 }
                 switch (tail[0]) {
-                case USB_CMD_PING:   handle_ping(); break;
-                case USB_CMD_FRAME:  handle_frame(); break;
-                case USB_CMD_CONFIG: handle_config(tail[1], tail[2], tail[3]); break;
-                case USB_CMD_CLEAR:  handle_clear(tail[1]); break;
-                case USB_CMD_REBOOT: handle_reboot(); break;
-                case USB_CMD_BLESEC: handle_blesec(tail[1]); break;
+                case DESK_CMD_PING:
+                    desk_cmd_handle_ping(usb_reply_raw, NULL, tail[1], -1);
+                    break;
+                case DESK_CMD_FRAME:
+                    handle_frame(tail[1], tail[2]);
+                    break;
+                case DESK_CMD_CONFIG:
+                    desk_cmd_handle_config(usb_reply_raw, NULL, tail[1], tail[2], tail[3]);
+                    break;
+                case DESK_CMD_CLEAR:
+                    desk_cmd_handle_clear(usb_reply_raw, NULL, tail[1]);
+                    break;
+                case DESK_CMD_REBOOT:
+                    handle_reboot();
+                    break;
+                case DESK_CMD_BLESEC:
+                    handle_blesec(tail[1]);
+                    break;
+                case DESK_CMD_WALLPAPER:
+                    handle_wallpaper(tail[1], tail[2], tail[3]);
+                    break;
                 default:
                     usb_replyf("MOINK_USB ERR unknown_cmd\n");
                     break;
