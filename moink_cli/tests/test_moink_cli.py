@@ -1,4 +1,4 @@
-"""Unit and integration tests for moink_push (offline, zero hardware required)."""
+"""Unit and integration tests for moink_cli (offline, zero hardware required)."""
 
 from __future__ import annotations
 
@@ -12,13 +12,12 @@ from unittest import mock
 
 from PIL import Image
 
-from moink_push.ble_transport import (
+from moink_cli.ble_transport import (
     MoinkBLEClient,
     create_moink_client,
 )
-from moink_push.collector import CustomWidget, collect_mac_snapshot
-from moink_push.daemon import push_image_once, run_watch_loop
-from moink_push.palette import (
+from moink_cli.daemon import push_image_once
+from moink_cli.palette import (
     IDX_BLACK,
     IDX_RED,
     IDX_WHITE,
@@ -30,7 +29,7 @@ from moink_push.palette import (
     RGB_YELLOW,
     rgb_image_to_indices,
 )
-from moink_push.protocol import (
+from moink_cli.protocol import (
     DEV_H,
     DEV_PAYLOAD_LEN,
     DEV_W,
@@ -46,9 +45,9 @@ from moink_push.protocol import (
     parse_frame_header,
     rotate_cw_90,
 )
-from moink_push.renderer import make_eink_preview, prepare_arbitrary_image, render_mac_dashboard
-from moink_push.tests.mocks import MockBLEBackend, MockMoinkStream
-from moink_push.transport import (
+from moink_cli.ui_kit import make_eink_preview, prepare_arbitrary_image
+from moink_cli.tests.mocks import MockBLEBackend, MockMoinkStream
+from moink_cli.transport import (
     ESP32C3_PID,
     ESP32C3_VID,
     MoinkBusyError,
@@ -278,14 +277,14 @@ class TestBLETransportAndAutoMode(unittest.TestCase):
 
     def test_auto_mode_prefers_usb_and_falls_back_to_ble(self) -> None:
         # 1. USB present -> picks MoinkUSBClient
-        with mock.patch("moink_push.ble_transport.find_moink_port", return_value="/dev/cu.usbmodem123"):
+        with mock.patch("moink_cli.ble_transport.find_moink_port", return_value="/dev/cu.usbmodem123"):
             cli = create_moink_client(via="auto")
             self.assertIsInstance(cli, MoinkUSBClient)
             self.assertEqual(cli.port, "/dev/cu.usbmodem123")
 
         # 2. USB absent -> falls back to MoinkBLEClient
         with mock.patch(
-            "moink_push.ble_transport.find_moink_port",
+            "moink_cli.ble_transport.find_moink_port",
             side_effect=MoinkDeviceNotFoundError("no usb"),
         ):
             cli = create_moink_client(via="auto")
@@ -296,7 +295,7 @@ class TestBLETransportAndAutoMode(unittest.TestCase):
         self.assertIsInstance(cli_usb, MoinkUSBClient)
 
         # 4. Explicit --ble-name -> forces MoinkBLEClient even if USB exists
-        with mock.patch("moink_push.ble_transport.find_moink_port", return_value="/dev/cu.usbmodem123"):
+        with mock.patch("moink_cli.ble_transport.find_moink_port", return_value="/dev/cu.usbmodem123"):
             cli_ble = create_moink_client(ble_name="MoInk-A1B2")
             self.assertIsInstance(cli_ble, MoinkBLEClient)
 
@@ -306,31 +305,8 @@ class TestBLETransportAndAutoMode(unittest.TestCase):
         self.assertEqual(cli_port.port, "/dev/cu.usbmodem999")
 
 
-class TestCollectorAndRenderer(unittest.TestCase):
-    def test_collect_and_render_portrait_and_landscape(self) -> None:
-        snap = collect_mac_snapshot(sample_secs=0.1)
-        img_p = render_mac_dashboard(snap, landscape=False)
-        self.assertEqual(img_p.size, (PORTRAIT_W, PORTRAIT_H))
-        # Ensure strict 4-color output
-        colors = set(img_p.get_flattened_data())
-        self.assertTrue(colors.issubset(set(PALETTE_RGB)), f"Non-palette colors: {colors - set(PALETTE_RGB)}")
-
-        frame_p = encode_image_to_frame(img_p, dither="none", panel=PANEL_A1)
-        hdr = parse_frame_header(frame_p[:FRAME_HDR_LEN])
-        self.assertEqual(hdr["width"], DEV_W)
-        self.assertEqual(hdr["height"], DEV_H)
-
-        # Custom widgets + notes + landscape
-        snap.widgets = [
-            CustomWidget(title="测试", value="OK", sub="子文本", accent="yellow"),
-            CustomWidget(title="提醒", value="2 条", sub="紧急", accent="red"),
-        ]
-        snap.notes = ["自定义便签行"]
-        img_l = render_mac_dashboard(snap, landscape=True)
-        self.assertEqual(img_l.size, (DEV_W, DEV_H))
-        self.assertTrue(set(img_l.get_flattened_data()).issubset(set(PALETTE_RGB)))
-
-        # Arbitrary image Atkinson dithering
+class TestImagePreparation(unittest.TestCase):
+    def test_prepare_arbitrary_image_and_eink_preview(self) -> None:
         with tempfile.NamedTemporaryFile(suffix=".png") as tf:
             grad = Image.new("RGB", (300, 200))
             gpx = grad.load()
@@ -342,6 +318,10 @@ class TestCollectorAndRenderer(unittest.TestCase):
             self.assertEqual(q_img.size, (PORTRAIT_W, PORTRAIT_H))
             self.assertEqual(eff, "none")
             self.assertTrue(set(q_img.get_flattened_data()).issubset(set(PALETTE_RGB)))
+            frame_p = encode_image_to_frame(q_img, dither="none", panel=PANEL_A1)
+            hdr = parse_frame_header(frame_p[:FRAME_HDR_LEN])
+            self.assertEqual(hdr["width"], DEV_W)
+            self.assertEqual(hdr["height"], DEV_H)
             sim = make_eink_preview(q_img)
             self.assertEqual(sim.size, (PORTRAIT_W, PORTRAIT_H))
 
@@ -354,7 +334,7 @@ class TestReviewRegressions(unittest.TestCase):
             PortInfo("/dev/cu.usbserial-1", 0x1A86, 0x7523, "CH340", None),
             PortInfo("/dev/cu.usbserial-2", 0x0403, 0x6001, "FTDI", None),
         ]
-        with mock.patch("moink_push.transport.list_usb_ports", return_value=unrelated):
+        with mock.patch("moink_cli.transport.list_usb_ports", return_value=unrelated):
             with self.assertRaises(MoinkDeviceNotFoundError):
                 find_moink_port(None)
 
@@ -366,8 +346,8 @@ class TestReviewRegressions(unittest.TestCase):
             PortInfo("/dev/cu.usbmodem-other", ESP32C3_VID, ESP32C3_PID, "Other C3", None),
             PortInfo("/dev/cu.usbmodem-moink", ESP32C3_VID, ESP32C3_PID, "MoInk Desk", None),
         ]
-        with mock.patch("moink_push.transport.list_usb_ports", return_value=multi_c3), mock.patch(
-            "moink_push.transport._probe_usb_moink",
+        with mock.patch("moink_cli.transport.list_usb_ports", return_value=multi_c3), mock.patch(
+            "moink_cli.transport._probe_usb_moink",
             side_effect=lambda dev, timeout=0.6: dev == "/dev/cu.usbmodem-moink",
         ):
             self.assertEqual(find_moink_port(None), "/dev/cu.usbmodem-moink")
@@ -500,40 +480,6 @@ class TestReviewRegressions(unittest.TestCase):
         self.assertEqual(rb2["action"], "skipped")
         self.assertEqual(len(mock_a.received_frames), 2)
         self.assertEqual(len(mock_b.received_frames), 1)
-
-    def test_watch_loop_survives_serial_and_bleak_errors(self) -> None:
-        from serial import SerialException
-
-        class FakeBleakError(Exception):
-            pass
-
-        img = Image.new("RGB", (PORTRAIT_W, PORTRAIT_H), RGB_WHITE)
-        healthy = MockMoinkStream()
-        calls = {"n": 0}
-        logs = []
-
-        def flaky_factory():
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise SerialException("USB disconnected mid-transfer")
-            if calls["n"] == 2:
-                raise FakeBleakError("CoreBluetooth peripheral disconnected")
-            if calls["n"] == 3:
-                raise TimeoutError("link timed out")
-            return MoinkUSBClient(port="/dev/cu.recover", stream=healthy)
-
-        with mock.patch("moink_push.daemon.time.sleep"):
-            rc = run_watch_loop(
-                lambda: img,
-                interval_s=1,
-                max_ticks=4,
-                client_factory=flaky_factory,
-                log_fn=logs.append,
-            )
-
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(healthy.received_frames), 1)
-        self.assertEqual(len(logs), 4)
 
     def test_package_desk_bins_rejects_non_desk_firmware(self) -> None:
         import importlib.util
@@ -693,7 +639,7 @@ class TestIdleWallpaper(unittest.TestCase):
         self.assertEqual(mock_dev.wp_act, 0)
 
     def test_cli_duration_parser(self) -> None:
-        from moink_push.cli import _parse_duration_sec
+        from moink_cli.cli import _parse_duration_sec
 
         self.assertEqual(_parse_duration_sec("off", "--idle"), 0)
         self.assertEqual(_parse_duration_sec("0", "--idle"), 0)
@@ -744,7 +690,7 @@ class TestArchitectureAndCliUX(unittest.TestCase):
             self.assertIsNone(cli.device_id)
 
     def test_slot_bounds_reject_wraparound_256_and_negative(self) -> None:
-        from moink_push import cli as cli_mod
+        from moink_cli import cli as cli_mod
 
         usb_mock = MockMoinkStream(device_id="S001")
         cli = MoinkUSBClient(stream=usb_mock)
@@ -778,7 +724,7 @@ class TestArchitectureAndCliUX(unittest.TestCase):
         self.assertEqual(len(legacy_usb.wallpapers), 0)
 
     def test_batch_preview_refuses_to_overwrite_source_images(self) -> None:
-        from moink_push import cli as cli_mod
+        from moink_cli import cli as cli_mod
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -892,7 +838,7 @@ class TestArchitectureAndCliUX(unittest.TestCase):
         self.assertEqual(len(dev.received_frames), 3)
 
     def test_push_instance_lock_blocks_overlap(self) -> None:
-        from moink_push.daemon import push_instance_lock
+        from moink_cli.daemon import push_instance_lock
 
         with tempfile.TemporaryDirectory() as td:
             lf = Path(td) / "push.lock"
@@ -906,9 +852,9 @@ class TestArchitectureAndCliUX(unittest.TestCase):
     def test_cli_status_wp_backfill_index_show_wait_failure_and_lock(self) -> None:
         import io
         from contextlib import redirect_stdout
-        from moink_push import cli as cli_mod
-        from moink_push import wallpaper_index as wpi
-        from moink_push.daemon import push_instance_lock
+        from moink_cli import cli as cli_mod
+        from moink_cli import wallpaper_index as wpi
+        from moink_cli.daemon import push_instance_lock
 
         usb_mock = MockMoinkStream(panel=1, preset=2, device_id="CAFE")
 
@@ -950,14 +896,14 @@ class TestArchitectureAndCliUX(unittest.TestCase):
                     rc = cli_mod.main(argv)
                 return rc, buf.getvalue()
 
-            # 1. status human & json
-            rc, out_h = run_cli(["status"])
+            # 1. device status human & json
+            rc, out_h = run_cli(["device", "status"])
             self.assertEqual(rc, 0)
             self.assertIn("整合板 (preset=2)", out_h)
             self.assertIn("CAFE", out_h)
             self.assertIn("4.12 V", out_h)
 
-            rc, out_j = run_cli(["status", "--json"])
+            rc, out_j = run_cli(["device", "status", "--json"])
             self.assertEqual(rc, 0)
             st_doc = json.loads(out_j)
             self.assertEqual(st_doc["device_id"], "CAFE")
@@ -1032,8 +978,8 @@ class TestArchitectureAndCliUX(unittest.TestCase):
 
     def test_doctor_no_ble_conflict_and_launchctl_error_handling(self) -> None:
         import plistlib
-        from moink_push.daemon import uninstall_launch_agent
-        from moink_push.doctor import check_device_handshake, check_launch_agent, run_doctor
+        from moink_cli.daemon import stop_service
+        from moink_cli.doctor import check_device_handshake, check_service, run_doctor
 
         # 1. Healthy & misconfigured device checks
         good = MockMoinkStream(panel=1, preset=2, disp_err=0, device_id="D001")
@@ -1053,10 +999,10 @@ class TestArchitectureAndCliUX(unittest.TestCase):
         self.assertEqual(by_name["空闲壁纸"].status, "warn")
 
         # 2. doctor --no-ble MUST NOT fall back to BLE client when no USB exists
-        with mock.patch("moink_push.doctor.list_usb_ports", return_value=[]), mock.patch(
-            "moink_push.transport.list_usb_ports", return_value=[]
+        with mock.patch("moink_cli.doctor.list_usb_ports", return_value=[]), mock.patch(
+            "moink_cli.transport.list_usb_ports", return_value=[]
         ), mock.patch(
-            "moink_push.ble_transport.MoinkBLEClient",
+            "moink_cli.ble_transport.MoinkBLEClient",
             side_effect=AssertionError("MoinkBLEClient must not be constructed with --no-ble!"),
         ):
             checks_noble = run_doctor(scan_ble=False, via="auto")
@@ -1068,21 +1014,21 @@ class TestArchitectureAndCliUX(unittest.TestCase):
 
         # 3. launchctl print timeout -> doctor reports warn (NOT "运行中")
         with tempfile.TemporaryDirectory() as td:
-            pf = Path(td) / "com.moink.usbpush.plist"
+            pf = Path(td) / "com.moink.desk.plist"
             with pf.open("wb") as f:
-                plistlib.dump({"Label": "com.moink.usbpush", "StartInterval": 120, "ProgramArguments": []}, f)
-            with mock.patch("moink_push.doctor.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 3)):
-                c_timeout = check_launch_agent(plist_file=pf, log_dir=Path(td))
+                plistlib.dump({"Label": "com.moink.desk", "StartInterval": 120, "ProgramArguments": []}, f)
+            with mock.patch("moink_cli.daemon.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 3)):
+                c_timeout = check_service(plist_file=pf, log_dir=Path(td))
             self.assertEqual(c_timeout.status, "warn")
             self.assertIn("无法确认", c_timeout.summary)
 
-            # 4. uninstall_launch_agent surfaces real bootout error and preserves plist
+            # 4. stop_service surfaces real bootout error and preserves plist
             bad_res = subprocess.CompletedProcess(["launchctl"], 1, stdout="", stderr="Operation not permitted")
-            with mock.patch("moink_push.daemon.launch_agent_path", return_value=pf), mock.patch(
-                "moink_push.daemon.subprocess.run", return_value=bad_res
+            with mock.patch("moink_cli.daemon.service_plist_path", return_value=pf), mock.patch(
+                "moink_cli.daemon.subprocess.run", return_value=bad_res
             ):
                 with self.assertRaises(MoinkTransportError):
-                    uninstall_launch_agent()
+                    stop_service()
             self.assertTrue(pf.exists(), "plist must be preserved when bootout fails!")
 
 
@@ -1091,7 +1037,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
 
     def test_macos_case_insensitive_and_hardlink_preview_collisions(self) -> None:
         import os
-        from moink_push import cli as cli_mod
+        from moink_cli import cli as cli_mod
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1123,7 +1069,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             self.assertEqual(src.read_bytes(), orig_src)
 
     def test_unsynced_index_persists_across_equal_count_replacement(self) -> None:
-        from moink_push import wallpaper_index as wpi
+        from moink_cli import wallpaper_index as wpi
 
         with tempfile.TemporaryDirectory() as td:
             idx = Path(td) / "wp.json"
@@ -1143,7 +1089,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             self.assertEqual(entries2, [])
 
     def test_legacy_guard_cannot_be_bypassed_via_push_frame_or_reopen_or_bad_reply(self) -> None:
-        from moink_push.base_client import BaseMoinkClient
+        from moink_cli.base_client import BaseMoinkClient
 
         frame = encode_image_to_frame(Image.new("RGB", (PORTRAIT_W, PORTRAIT_H), RGB_RED))
 
@@ -1211,7 +1157,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             created.append(kwargs)
             return MoinkBLEClient(backend=board_b)
 
-        with mock.patch("moink_push.daemon.create_moink_client", side_effect=fake_create):
+        with mock.patch("moink_cli.daemon.create_moink_client", side_effect=fake_create):
             res = push_image_once(
                 img,
                 via="ble",
@@ -1240,14 +1186,14 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         self.assertEqual(rep["slot"], "1")
 
     def test_doctor_skips_handshake_when_flock_held(self) -> None:
-        from moink_push.daemon import push_instance_lock
-        from moink_push.doctor import check_device_handshake
+        from moink_cli.daemon import push_instance_lock
+        from moink_cli.doctor import check_device_handshake
 
         with tempfile.TemporaryDirectory() as td:
             lf = Path(td) / "busy.lock"
             with push_instance_lock(lf):
                 with mock.patch(
-                    "moink_push.doctor.create_moink_client",
+                    "moink_cli.doctor.create_moink_client",
                     side_effect=AssertionError("Must not probe/open device while flock is held!"),
                 ):
                     checks = check_device_handshake(lock_file=lf)
@@ -1258,8 +1204,8 @@ class TestRound2ReviewRegressions(unittest.TestCase):
     def test_index_write_failure_is_reported_honestly_on_show_wait_error(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        from moink_push import cli as cli_mod
-        from moink_push import wallpaper_index as wpi
+        from moink_cli import cli as cli_mod
+        from moink_cli import wallpaper_index as wpi
 
         usb_mock = MockMoinkStream(device_id="IDXF", disp_err=-1)
         with tempfile.TemporaryDirectory() as td:
@@ -1284,26 +1230,26 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             self.assertIn("本地索引写入失败", err_buf.getvalue())
             self.assertNotIn("本地索引已更新", err_buf.getvalue())
 
-    def test_install_agent_bootout_error_and_doctor_print_perm_error(self) -> None:
+    def test_start_service_bootout_error_and_doctor_print_perm_error(self) -> None:
         import plistlib
-        from moink_push.daemon import install_launch_agent
-        from moink_push.doctor import check_launch_agent
+        from moink_cli.daemon import start_service
+        from moink_cli.doctor import check_service
 
         with tempfile.TemporaryDirectory() as td:
-            pf = Path(td) / "com.moink.usbpush.plist"
-            orig_bytes = plistlib.dumps({"Label": "com.moink.usbpush", "StartInterval": 99, "ProgramArguments": []})
+            pf = Path(td) / "com.moink.desk.plist"
+            orig_bytes = plistlib.dumps({"Label": "com.moink.desk", "StartInterval": 99, "ProgramArguments": []})
             pf.write_bytes(orig_bytes)
 
             perm_err = subprocess.CompletedProcess(["launchctl"], 1, stdout="", stderr="Operation not permitted")
-            with mock.patch("moink_push.daemon.launch_agent_path", return_value=pf), mock.patch(
-                "moink_push.daemon.subprocess.run", return_value=perm_err
+            with mock.patch("moink_cli.daemon.service_plist_path", return_value=pf), mock.patch(
+                "moink_cli.daemon.subprocess.run", return_value=perm_err
             ):
                 with self.assertRaises(MoinkTransportError):
-                    install_launch_agent(interval_s=120)
+                    start_service(config_path="/tmp/config.toml", interval_s=300)
             self.assertEqual(pf.read_bytes(), orig_bytes, "Existing plist must NOT be overwritten when bootout fails!")
 
-            with mock.patch("moink_push.doctor.subprocess.run", return_value=perm_err):
-                chk = check_launch_agent(plist_file=pf, log_dir=Path(td))
+            with mock.patch("moink_cli.daemon.subprocess.run", return_value=perm_err):
+                chk = check_service(plist_file=pf, log_dir=Path(td))
             self.assertEqual(chk.status, "warn")
             self.assertIn("无法确认", chk.summary)
             self.assertIn("Operation not permitted", chk.summary)
@@ -1312,11 +1258,11 @@ class TestRound2ReviewRegressions(unittest.TestCase):
 class TestHardeningAndCleanupRegressions(unittest.TestCase):
     """Focused regression tests for real transport, index, BLE timeout, cache, and CLI bugs."""
 
-    def test_wp_ls_warns_on_index_persist_failure_and_wp_status_is_pure_readonly(self) -> None:
+    def test_wp_ls_warns_on_index_persist_failure(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        from moink_push import cli as cli_mod
-        from moink_push import wallpaper_index as wpi
+        from moink_cli import cli as cli_mod
+        from moink_cli import wallpaper_index as wpi
 
         with tempfile.TemporaryDirectory() as td:
             idx = Path(td) / "wp.json"
@@ -1328,35 +1274,22 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
             wpi.record_wallpaper_add("dev:G002", 0, wp_cnt=1, expected_prev_cnt=0, source_path="/tmp/A.png", index_file=idx)
             wpi.record_wallpaper_add("dev:G002", 1, wp_cnt=2, expected_prev_cnt=1, source_path="/tmp/B.png", index_file=idx)
 
-            # 1. If os.replace fails during wp ls invalidation, read-only wp ls warns on stderr and still exits 0
             out_b, err_b = io.StringIO(), io.StringIO()
             with mock.patch.object(cli_mod, "_open_client", side_effect=lambda _a: MoinkUSBClient(port="/dev/cu.g2", stream=usb_mock)), mock.patch.object(
                 cli_mod, "DEFAULT_LOCK_FILE", lf
             ), mock.patch.object(
                 cli_mod, "reconcile_wallpaper_entries",
                 side_effect=lambda k, c: wpi.reconcile_wallpaper_entries(k, c, index_file=idx),
-            ), mock.patch("moink_push.wallpaper_index.os.replace", side_effect=OSError("disk full")), redirect_stdout(out_b), redirect_stderr(err_b):
+            ), mock.patch("moink_cli.wallpaper_index.os.replace", side_effect=OSError("disk full")), redirect_stdout(out_b), redirect_stderr(err_b):
                 rc = cli_mod.main(["wp", "ls"])
             self.assertEqual(rc, 0)
             self.assertIn("写盘失败", err_b.getvalue())
 
-            # 2. wp status is purely read-only (never touches local wallpaper index)
-            out_s = io.StringIO()
-            with mock.patch.object(cli_mod, "_open_client", side_effect=lambda _a: MoinkUSBClient(port="/dev/cu.g2", stream=usb_mock)), mock.patch.object(
-                cli_mod, "DEFAULT_LOCK_FILE", lf
-            ), mock.patch.object(
-                cli_mod, "reconcile_wallpaper_entries",
-                side_effect=AssertionError("wp status must not write local index"),
-            ), redirect_stdout(out_s):
-                rc_st = cli_mod.main(["wp", "status", "--json"])
-            self.assertEqual(rc_st, 0)
-            self.assertEqual(json.loads(out_s.getvalue())["wp_cnt"], 1)
-
     def test_legacy_firmware_missing_wp_cnt_does_not_wipe_local_index(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        from moink_push import cli as cli_mod
-        from moink_push import wallpaper_index as wpi
+        from moink_cli import cli as cli_mod
+        from moink_cli import wallpaper_index as wpi
 
         leg_ble = MockBLEBackend(device_id="OLD1", label="ble:MoInk-OLD1", legacy_no_wallpaper=True)
         with tempfile.TemporaryDirectory() as td:
@@ -1442,7 +1375,7 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
         self.assertEqual(len(leg.received_frames), 2)
 
     def test_setup_cli_distinguishes_pending_ble_unpair_from_completed_usb_unpair(self) -> None:
-        from moink_push import cli as cli_mod
+        from moink_cli import cli as cli_mod
         import io
         from contextlib import redirect_stdout
 
@@ -1464,7 +1397,7 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
             with mock.patch.object(cli_mod, "DEFAULT_LOCK_FILE", lk), mock.patch.object(
                 cli_mod, "_open_client", return_value=_FakePendingClient()
             ), redirect_stdout(out):
-                rc = cli_mod.main(["setup", "--ble-unpair"])
+                rc = cli_mod.main(["device", "setup", "--ble-unpair"])
             self.assertEqual(rc, 0)
             self.assertIn("已受理", out.getvalue())
 
@@ -1472,49 +1405,49 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
             with mock.patch.object(cli_mod, "DEFAULT_LOCK_FILE", lk), mock.patch.object(
                 cli_mod, "_open_client", return_value=_FakePendingClient()
             ), redirect_stdout(out2):
-                rc2 = cli_mod.main(["setup", "--ble-pin", "123456"])
+                rc2 = cli_mod.main(["device", "setup", "--ble-pin", "123456"])
             self.assertEqual(rc2, 0)
             self.assertIn("已受理", out2.getvalue())
 
     def test_launchctl_112_domain_error_not_treated_as_unloaded(self) -> None:
         import plistlib
-        from moink_push.daemon import install_launch_agent, uninstall_launch_agent
-        from moink_push.doctor import check_launch_agent
+        from moink_cli.daemon import start_service, stop_service
+        from moink_cli.doctor import check_service
 
         domain_112 = subprocess.CompletedProcess(
             ["launchctl"], 112, stdout="", stderr="Could not find domain for"
         )
 
         with tempfile.TemporaryDirectory() as td:
-            pf = Path(td) / "com.moink.usbpush.plist"
-            orig_bytes = plistlib.dumps({"Label": "com.moink.usbpush", "StartInterval": 77, "ProgramArguments": []})
+            pf = Path(td) / "com.moink.desk.plist"
+            orig_bytes = plistlib.dumps({"Label": "com.moink.desk", "StartInterval": 77, "ProgramArguments": []})
             pf.write_bytes(orig_bytes)
 
-            with mock.patch("moink_push.doctor.subprocess.run", return_value=domain_112):
-                chk = check_launch_agent(plist_file=pf, log_dir=Path(td))
+            with mock.patch("moink_cli.daemon.subprocess.run", return_value=domain_112):
+                chk = check_service(plist_file=pf, log_dir=Path(td))
             self.assertEqual(chk.status, "warn")
             self.assertIn("无法确认", chk.summary)
             self.assertIn("Could not find domain", chk.summary)
 
-            with mock.patch("moink_push.daemon.launch_agent_path", return_value=pf), mock.patch(
-                "moink_push.daemon.subprocess.run", return_value=domain_112
+            with mock.patch("moink_cli.daemon.service_plist_path", return_value=pf), mock.patch(
+                "moink_cli.daemon.subprocess.run", return_value=domain_112
             ):
                 with self.assertRaises(MoinkTransportError):
-                    uninstall_launch_agent()
+                    stop_service()
             self.assertTrue(pf.exists())
 
-            with mock.patch("moink_push.daemon.launch_agent_path", return_value=pf), mock.patch(
-                "moink_push.daemon.subprocess.run", return_value=domain_112
+            with mock.patch("moink_cli.daemon.service_plist_path", return_value=pf), mock.patch(
+                "moink_cli.daemon.subprocess.run", return_value=domain_112
             ):
                 with self.assertRaises(MoinkTransportError):
-                    install_launch_agent(interval_s=300)
+                    start_service(config_path="/tmp/config.toml", interval_s=300)
             self.assertEqual(pf.read_bytes(), orig_bytes)
 
     def test_malformed_wp_status_fields_rejected_before_modifying_index(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        from moink_push import cli as cli_mod
-        from moink_push import wallpaper_index as wpi
+        from moink_cli import cli as cli_mod
+        from moink_cli import wallpaper_index as wpi
 
         class _MalformedClient:
             def __init__(self, info):
@@ -1549,8 +1482,8 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
                 self.assertEqual(rc, 1, f"Expected failure for {bad_info}")
                 self.assertEqual(len(wpi.load_wallpaper_entries("dev:BAD1", index_file=idx)), 2)
 
-    def test_handshake_timeout_always_pushes_and_install_agent_rejects_conflicts(self) -> None:
-        from moink_push.daemon import install_launch_agent
+    def test_handshake_timeout_always_pushes_and_start_service_rejects_conflicts(self) -> None:
+        from moink_cli.daemon import start_service
 
         class _TimeoutInfoBLE(MockBLEBackend):
             async def read_gatt_char(self, uuid: str) -> bytes:
@@ -1575,18 +1508,18 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
         self.assertEqual(len(b2.received_frames), 1)
 
         with self.assertRaises(MoinkTransportError):
-            install_launch_agent(ble_addr="UUID-B", ble_name="MoInk-AAAA")
+            start_service(config_path="/tmp/c.toml", ble_addr="UUID-B", ble_name="MoInk-AAAA")
         with self.assertRaises(MoinkTransportError):
-            install_launch_agent(port="/dev/cu.a", ble_name="MoInk-AAAA")
+            start_service(config_path="/tmp/c.toml", port="/dev/cu.a", ble_name="MoInk-AAAA")
         with self.assertRaises(MoinkTransportError):
-            install_launch_agent(via="usb", ble_name="MoInk-AAAA")
+            start_service(config_path="/tmp/c.toml", via="usb", ble_name="MoInk-AAAA")
 
     def test_wp_add_show_suppressed_still_records_local_index_and_reboot_timeout_covers_quiesce(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        from moink_push import cli as cli_mod
-        from moink_push import wallpaper_index as wpi
-        from moink_push.protocol import frame_tag64_hex
+        from moink_cli import cli as cli_mod
+        from moink_cli import wallpaper_index as wpi
+        from moink_cli.protocol import frame_tag64_hex
 
         dev = MockMoinkStream(device_id="QSK1")
         dev.suppress_wp_show = True

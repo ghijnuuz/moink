@@ -1,12 +1,10 @@
-"""One-shot environment, USB/BLE transport, firmware, and launchd diagnostics (`moink doctor`)."""
+"""One-shot environment, config, USB/BLE transport, firmware, and launchd service diagnostics (`moink doctor`)."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib
-import os
-import plistlib
 import shutil
-import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -14,14 +12,14 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .base_client import MoinkBusyError, MoinkDeviceNotFoundError, MoinkTransportError
 from .ble_transport import MoinkClient, create_moink_client, scan_ble_devices
+from .carousel import DEFAULT_CONFIG_PATH, load_config
 from .daemon import (
-    AGENT_LABEL,
-    DEFAULT_CACHE_DIR,
     DEFAULT_LOCK_FILE,
-    _is_launchctl_not_loaded,
-    launch_agent_path,
+    SERVICE_LABEL,
+    get_service_status,
     push_instance_lock,
 )
+from .providers.ai_quota import resolve_agy_bin, resolve_codex_bin
 from .transport import ESP32C3_VID, list_usb_ports
 
 
@@ -42,20 +40,10 @@ class DoctorCheck:
         return d
 
 
-def _tail_lines(path: Path, max_lines: int = 5) -> List[str]:
-    try:
-        if not path.exists():
-            return []
-        lines = [ln.rstrip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()]
-        return [ln for ln in lines if ln][-max_lines:]
-    except Exception:
-        return []
-
-
 def check_environment() -> DoctorCheck:
     missing: List[str] = []
     versions: Dict[str, str] = {"python": sys.version.split()[0]}
-    for mod, pkg in (("PIL", "pillow"), ("serial", "pyserial"), ("bleak", "bleak"), ("psutil", "psutil")):
+    for mod, pkg in (("PIL", "pillow"), ("serial", "pyserial"), ("bleak", "bleak")):
         try:
             m = importlib.import_module(mod)
             versions[pkg] = str(getattr(m, "__version__", "ok"))
@@ -65,12 +53,20 @@ def check_environment() -> DoctorCheck:
     moink_bin = shutil.which("moink")
     versions["moink_bin"] = moink_bin or ""
 
+    if sys.version_info < (3, 11):
+        return DoctorCheck(
+            name="运行环境",
+            status="fail",
+            summary=f"Python {versions['python']} 版本过低（需 >= 3.11 以支持标准库 tomllib）",
+            hint="请使用 Python 3.11+ 重新创建虚拟环境：uv venv -p 3.11 .venv",
+            details=versions,
+        )
     if missing:
         return DoctorCheck(
             name="运行环境",
             status="fail",
             summary=f"缺少依赖: {', '.join(missing)}",
-            hint="请在项目虚拟环境中安装依赖：.venv/bin/pip install -e .",
+            hint="请在项目虚拟环境中安装依赖：uv pip install --python .venv/bin/python -e ./moink_cli",
             details=versions,
         )
     if not moink_bin:
@@ -86,6 +82,64 @@ def check_environment() -> DoctorCheck:
         status="ok",
         summary=f"Python {versions['python']} · 依赖齐备 · {moink_bin}",
         details=versions,
+    )
+
+
+def check_config(config_path: Optional[Path] = None) -> DoctorCheck:
+    cfg_p = (config_path or DEFAULT_CONFIG_PATH).expanduser()
+    if not cfg_p.exists():
+        return DoctorCheck(
+            name="轮播配置",
+            status="warn",
+            summary=f"尚未初始化配置文件 ({cfg_p})",
+            hint="执行：moink page init --city 上海",
+            details={"path": str(cfg_p), "exists": False},
+        )
+    try:
+        cfg = load_config(cfg_p)
+    except Exception as exc:
+        return DoctorCheck(
+            name="轮播配置",
+            status="fail",
+            summary=f"配置文件解析失败 ({cfg_p}): {exc}",
+            hint="请检查 TOML 语法或执行 `moink page init --force` 重置",
+            details={"path": str(cfg_p)},
+        )
+    pages = [str(p.get("id")) for p in cfg.get("pages", []) if isinstance(p, dict)]
+    has_ai_page = any(
+        isinstance(p, dict) and str(p.get("template") or "").strip().lower() == "ai_quota"
+        for p in cfg.get("pages", [])
+    )
+    missing_bins: List[str] = []
+    if has_ai_page:
+        ai_cfg = cfg.get("ai_quota") if isinstance(cfg.get("ai_quota"), dict) else {}
+        accounts = ai_cfg.get("accounts") if isinstance(ai_cfg.get("accounts"), list) else [
+            {"source": "agy", "enabled": True},
+            {"source": "codex", "enabled": True},
+        ]
+        for acc in accounts:
+            if not isinstance(acc, dict) or not acc.get("enabled", True):
+                continue
+            src = str(acc.get("source") or "").strip().lower()
+            if src in ("agy", "agy_cli", "antigravity") and not resolve_agy_bin(ai_cfg.get("agy_cmd")):
+                if "agy" not in missing_bins:
+                    missing_bins.append("agy")
+            elif src in ("codex", "codex_cli") and not resolve_codex_bin(ai_cfg.get("codex_cmd")):
+                if "codex" not in missing_bins:
+                    missing_bins.append("codex")
+    if missing_bins:
+        return DoctorCheck(
+            name="轮播配置",
+            status="warn",
+            summary=f"已加载 {len(pages)} 个页面 ({', '.join(pages)})，但未找到 AI 额度命令: {', '.join(missing_bins)}",
+            hint="如已安装在自定义路径（如 nvm/fnm），请在 config.toml [ai_quota] 中显式配置 agy_cmd / codex_cmd",
+            details={"path": str(cfg_p), "pages": pages, "missing_ai_bins": missing_bins},
+        )
+    return DoctorCheck(
+        name="轮播配置",
+        status="ok",
+        summary=f"已加载 {len(pages)} 个页面 ({', '.join(pages)}) · {cfg_p}",
+        details={"path": str(cfg_p), "pages": pages},
     )
 
 
@@ -152,8 +206,6 @@ def check_device_handshake(
     client_factory: Optional[Callable[[], MoinkClient]] = None,
     lock_file: Optional[Path] = DEFAULT_LOCK_FILE,
 ) -> List[DoctorCheck]:
-    import contextlib
-
     lock_cm = (
         push_instance_lock(lock_file)
         if (lock_file is not None and client_factory is None)
@@ -227,7 +279,7 @@ def check_device_handshake(
                 name="硬件配置",
                 status="warn",
                 summary=f"当前 preset={preset}, panel={panel}（非 V1.0 整合板 + A1 屏默认档）",
-                hint="如为咸鱼 V1.0 整合板 + A1 屏，执行：moink setup --preset board --panel A1 --reboot",
+                hint="如为 V1.0 整合板 + A1 屏，执行：moink device setup --preset board --panel A1 --reboot",
             )
         )
 
@@ -240,7 +292,7 @@ def check_device_handshake(
                 name="屏幕与供电",
                 status="fail",
                 summary=f"最近一次刷屏报错 (disp_err={disp_err}) · 电池 {bat_mv / 1000:.2f}V",
-                hint="检查屏幕排线接触及引脚预设，可尝试 moink clear --cycles 1 --wait 测试刷屏",
+                hint="检查屏幕排线接触及引脚预设，可尝试 moink device clear --cycles 1 --wait 测试刷屏",
             )
         )
     elif bat_mv > 0 and bat_mv < 3550 and not usb_on:
@@ -287,107 +339,80 @@ def check_device_handshake(
     return checks
 
 
-def check_launch_agent(
+def check_service(
     *,
     plist_file: Optional[Path] = None,
     log_dir: Optional[Path] = None,
 ) -> DoctorCheck:
-    pf = plist_file or launch_agent_path()
-    ld = log_dir or DEFAULT_CACHE_DIR
-    if not pf.exists():
-        return DoctorCheck(
-            name="后台定时任务",
-            status="warn",
-            summary="尚未安装 macOS launchd 后台定时推送",
-            hint="如需后台自动刷屏，执行：moink install-agent --interval 120",
-            details={"installed": False, "plist": str(pf)},
-        )
-
-    interval = None
-    prog_args: List[str] = []
-    try:
-        with pf.open("rb") as f:
-            data = plistlib.load(f)
-        interval = data.get("StartInterval")
-        prog_args = list(data.get("ProgramArguments", []))
-    except Exception as exc:
-        return DoctorCheck(
-            name="后台定时任务",
-            status="fail",
-            summary=f"plist 文件损坏 ({pf}): {exc}",
-            hint="重新安装：moink install-agent --interval 120",
-        )
-
-    loaded: Optional[bool] = None
-    load_err: Optional[str] = None
-    if sys.platform == "darwin":
-        try:
-            uid = os.getuid()
-            res = subprocess.run(
-                ["launchctl", "print", f"gui/{uid}/{AGENT_LABEL}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=3,
+    st = get_service_status(plist_file=plist_file, log_dir=log_dir)
+    if not st.get("installed"):
+        if st.get("legacy_plist"):
+            return DoctorCheck(
+                name="后台服务",
+                status="warn",
+                summary=f"检测到旧版遗留后台服务 ({st['legacy_plist']})",
+                hint="请执行 `moink service start` 自动清理旧服务并启动新版，或 `moink service stop` 卸载",
+                details=st,
             )
-            if res.returncode == 0:
-                loaded = True
-            elif _is_launchctl_not_loaded(res):
-                loaded = False
-            else:
-                loaded = None
-                load_err = (res.stderr or f"launchctl print exit {res.returncode}").strip()
-        except subprocess.TimeoutExpired:
-            loaded = None
-            load_err = "launchctl print 超时"
-        except Exception as exc:
-            loaded = None
-            load_err = str(exc)
+        return DoctorCheck(
+            name="后台服务",
+            status="warn",
+            summary="尚未启动 macOS launchd 后台定时推送服务",
+            hint="如需后台自动轮播，执行：moink service start",
+            details=st,
+        )
+    if st.get("corrupt"):
+        return DoctorCheck(
+            name="后台服务",
+            status="fail",
+            summary=f"plist 文件损坏 ({st.get('plist')}): {st.get('error')}",
+            hint="重新启动：moink service start",
+        )
 
-    err_tail = _tail_lines(ld / "agent.err.log", max_lines=3)
-    out_tail = _tail_lines(ld / "agent.log", max_lines=3)
-    details: Dict[str, Any] = {
-        "installed": True,
-        "loaded": loaded,
-        "interval_s": interval,
-        "plist": str(pf),
-        "args": prog_args,
-        "recent_log": out_tail,
-        "recent_err": err_tail,
-    }
-    if load_err:
-        details["load_error"] = load_err
+    interval = st.get("interval_s")
+    loaded = st.get("loaded")
+    load_err = st.get("load_error")
+    err_tail = st.get("recent_err") or []
+    out_tail = st.get("recent_log") or []
 
     if loaded is False:
         return DoctorCheck(
-            name="后台定时任务",
+            name="后台服务",
             status="warn",
             summary=f"plist 已存在（间隔 {interval}s），但 launchd 未加载",
-            hint="重新加载：moink install-agent --interval 120",
-            details=details,
+            hint="重新启动：moink service start",
+            details=st,
         )
     if loaded is None and sys.platform == "darwin":
         return DoctorCheck(
-            name="后台定时任务",
+            name="后台服务",
             status="warn",
             summary=f"plist 已存在（间隔 {interval}s），但无法确认 launchd 加载状态（{load_err or '未知错误'}）",
-            hint="可手动检查：launchctl print gui/$(id -u)/com.moink.usbpush",
-            details=details,
+            hint=f"可手动检查：launchctl print gui/$(id -u)/{SERVICE_LABEL}",
+            details=st,
+        )
+    if st.get("legacy_args"):
+        return DoctorCheck(
+            name="后台服务",
+            status="warn",
+            summary="检测到旧版后台服务配置（参数与当前 CLI 不兼容）",
+            hint="请重新执行：moink service start",
+            details=st,
         )
     if err_tail:
         return DoctorCheck(
-            name="后台定时任务",
+            name="后台服务",
             status="warn",
             summary=f"运行中（每 {interval}s），但最近存在错误日志: {err_tail[-1]}",
-            hint=f"查看完整日志：tail -n 30 {ld / 'agent.err.log'}",
-            details=details,
+            hint="查看错误日志：moink service logs --err",
+            details=st,
         )
     last_ok = f" · 最近输出: {out_tail[-1]}" if out_tail else ""
     return DoctorCheck(
-        name="后台定时任务",
+        name="后台服务",
         status="ok",
-        summary=f"已安装并运行（每 {interval}s）{last_ok}",
-        details=details,
+        summary=f"已启动并运行（每 {interval}s）{last_ok}",
+        details=st,
     )
 
 
@@ -400,6 +425,7 @@ def run_doctor(
     port: Optional[str] = None,
     ble_addr: Optional[str] = None,
     ble_name: Optional[str] = None,
+    config_path: Optional[Path] = None,
     client_factory: Optional[Callable[[], MoinkClient]] = None,
     plist_file: Optional[Path] = None,
     log_dir: Optional[Path] = None,
@@ -407,12 +433,14 @@ def run_doctor(
     if not offline and not scan_ble and (via == "ble" or ble_addr or ble_name):
         raise MoinkTransportError("--no-ble 不能与 --via ble / --ble-addr / --ble-name 同时使用")
 
-    checks: List[DoctorCheck] = [check_environment()]
+    checks: List[DoctorCheck] = [
+        check_environment(),
+        check_config(config_path),
+    ]
     if not offline:
         checks.append(check_usb_ports())
         if scan_ble and via != "usb" and not port:
             checks.append(check_ble_scan(timeout=ble_timeout, ble_name=ble_name))
-        # When --no-ble is set in auto mode, force USB-only handshake so BLE scanning is never triggered
         eff_via = "usb" if (not scan_ble and via in (None, "auto") and not port) else via
         checks.extend(
             check_device_handshake(
@@ -423,5 +451,5 @@ def run_doctor(
                 client_factory=client_factory,
             )
         )
-    checks.append(check_launch_agent(plist_file=plist_file, log_dir=log_dir))
+    checks.append(check_service(plist_file=plist_file, log_dir=log_dir))
     return checks

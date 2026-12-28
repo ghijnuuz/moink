@@ -1,4 +1,4 @@
-"""Local per-device wallpaper slot index (~/.cache/moink-push/wallpapers.json).
+"""Local per-device wallpaper slot index (~/.cache/moink/wallpapers.json).
 
 Matches src/store.c logical slot semantics (including physical-hole backfill insertion):
   - `record_wallpaper_add` INSERTS at the firmware-returned logical slot rather than overwriting;
@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-DEFAULT_WP_INDEX_FILE = Path.home() / ".cache" / "moink-push" / "wallpapers.json"
+DEFAULT_WP_INDEX_FILE = Path.home() / ".cache" / "moink" / "wallpapers.json"
 UNKNOWN_SLOT_NAME = "(设备端已有 / 来源未知)"
 
 

@@ -170,10 +170,10 @@ moink/
 
 ## MoInk Desk 桌面直连版（本 Fork 新增）
 
-除保留原版 `env:moink`（Wi-Fi 热点 / 网页 / 看板 / OTA）零改动外，本 fork 新增精简桌面直连固件 **`env:moink_desk`**（USB + BLE 5.0 双通道，无 Wi-Fi，106 KB 片上 RAM 帧缓冲零 Flash 磨损，BLE 5.0 加密与单机绑定锁）及 macOS 定时绘图推送工具 **`moink_push`**。
+除保留原版 `env:moink`（Wi-Fi 热点 / 网页 / 看板 / OTA）零改动外，本 fork 新增精简桌面直连固件 **`env:moink_desk`**（USB + BLE 5.0 双通道，无 Wi-Fi，106 KB 片上 RAM 帧缓冲零 Flash 磨损，BLE 5.0 加密与单机绑定锁）及 macOS 桌面轮播与设备管理工具 **`moink-cli`**（`moink_cli/`）。
 
 - 编译与打包：`python tools/package_desk_bins.py --build`（产出 `moink_desk_merged.bin` / `moink_desk_app.bin`）
-- 使用说明、刷机与 macOS 定时推送配置：见 [moink_push/README.md](moink_push/README.md)
+- 使用说明、刷机与 macOS 定时推送配置：见 [moink_cli/README.md](moink_cli/README.md)
 
 ---
 

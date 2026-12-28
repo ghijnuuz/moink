@@ -52,7 +52,7 @@ from .protocol import (
 )
 from .transport import MoinkUSBClient, find_moink_port
 
-BLE_CACHE_FILE = Path.home() / ".cache" / "moink-push" / "last_ble.json"
+BLE_CACHE_FILE = Path.home() / ".cache" / "moink" / "last_ble.json"
 
 
 @dataclass

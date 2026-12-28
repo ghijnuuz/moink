@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moink-cli"
+version = "0.3.0"
+description = "macOS USB/BLE multi-page renderer, wallpaper manager, and push CLI for MoInk Desk e-ink display"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pillow>=10.0",
+    "pyserial>=3.5",
+    "bleak>=0.22",
+]
+
+[project.scripts]
+moink = "moink_cli.cli:main"
+
+[tool.setuptools]
+packages = ["moink_cli", "moink_cli.providers", "moink_cli.templates"]
+
+[tool.setuptools.package-dir]
+moink_cli = "."

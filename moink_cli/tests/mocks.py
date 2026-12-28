@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Callable, List, Optional, Tuple
 
-from moink_push.protocol import (
+from moink_cli.protocol import (
     ARG_KEEP,
     BLE_CHR_CTRL_UUID,
     BLE_CHR_DATA_UUID,

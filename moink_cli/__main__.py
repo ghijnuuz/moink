@@ -1,4 +1,4 @@
-"""Entry point for `python -m moink_push`."""
+"""Entry point for `python -m moink_cli`."""
 
 from .cli import main
 
