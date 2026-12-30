@@ -116,6 +116,23 @@ def render_ai_quota_page(
         title_cy = y0 + header_h // 2 + 1
         acc_name = str(acc.get("name") or "AI")
         plan = str(acc.get("plan") or "").strip()
+        windows = [w for w in (acc.get("windows") or []) if isinstance(w, dict)][:2]
+        raw_detail = acc.get("detail") if isinstance(acc.get("detail"), dict) else None
+        show_detail_row = bool(
+            raw_detail
+            and len(windows) == 1
+            and (raw_detail.get("left") or raw_detail.get("right"))
+        )
+        header_note = ""
+        if raw_detail and not show_detail_row:
+            header_note = str(raw_detail.get("compact") or raw_detail.get("left") or "").strip()
+
+        note_reserve = 0
+        disp_note = ""
+        if header_note:
+            disp_note = truncate_text(draw, header_note, f_plan, 175)
+            hn_w, _ = text_size(draw, disp_note, f_plan)
+            note_reserve = hn_w + 14
 
         plan_reserve = 0
         disp_plan = ""
@@ -124,7 +141,7 @@ def render_ai_quota_page(
             pw_est, _ = text_size(draw, disp_plan, f_plan)
             plan_reserve = pw_est + 32
 
-        max_name_w = max(120, (rx - lx) - plan_reserve)
+        max_name_w = max(110, (rx - lx) - plan_reserve - note_reserve)
         disp_name = truncate_text(draw, acc_name, f_acc_name, max_name_w)
         draw_sharp_text(img, (lx, title_cy), disp_name, f_acc_name, RGB_BLACK, anchor="lm")
         if disp_plan:
@@ -134,9 +151,10 @@ def render_ai_quota_page(
                 bg=RGB_WHITE, fg=RGB_BLACK, outline=RGB_BLACK,
                 pad_x=9, pad_y=3, radius=7,
             )
+        if disp_note:
+            draw_sharp_text(img, (rx, title_cy), disp_note, f_plan, RGB_BLACK, anchor="rm")
         draw.line((lx, y0 + header_h, rx, y0 + header_h), fill=RGB_BLACK, width=2)
 
-        windows = [w for w in (acc.get("windows") or []) if isinstance(w, dict)][:2]
         if not windows:
             body_cy = (y0 + header_h + y1) // 2
             draw_sharp_text(
@@ -152,7 +170,12 @@ def render_ai_quota_page(
         tag_h = 22 if compact else 30
         row_span = 46 if compact else 68
         row_gap = 6 if compact else 10
-        total_rows_h = len(windows) * row_span + max(0, len(windows) - 1) * row_gap
+        detail_h = (28 if compact else 40) if show_detail_row else 0
+        total_rows_h = (
+            len(windows) * row_span
+            + max(0, len(windows) - 1) * row_gap
+            + ((row_gap + detail_h) if show_detail_row else 0)
+        )
         start_wy = body_top + max(0, (body_bot - body_top - total_rows_h) // 2)
 
         for wi, win in enumerate(windows):
@@ -200,5 +223,31 @@ def render_ai_quota_page(
                 img, (rx, meta_y), truncate_text(draw, reset_in, f_meta, 210), f_meta,
                 RGB_RED if is_red else RGB_BLACK, anchor="rm",
             )
+
+        if show_detail_row and raw_detail is not None:
+            dy = start_wy + len(windows) * row_span + row_gap
+            sep_y = dy - (row_gap // 2 + 1)
+            for dx in range(lx, rx, 9):
+                draw.line((dx, sep_y, min(dx + 4, rx), sep_y), fill=RGB_BLACK, width=1)
+            d_cy = dy + detail_h // 2
+            d_tag = str(raw_detail.get("tag") or "额度").strip()
+            d_left = str(raw_detail.get("left") or "").strip()
+            d_right = str(raw_detail.get("right") or "").strip()
+
+            draw_pill(
+                img, draw, lx, d_cy, truncate_text(draw, d_tag, f_plan, win_tag_w - 6), f_plan,
+                bg=RGB_WHITE, fg=RGB_BLACK, outline=RGB_BLACK,
+                radius=7, fixed_w=win_tag_w, fixed_h=tag_h,
+            )
+            right_w = 0
+            disp_right = ""
+            if d_right:
+                disp_right = truncate_text(draw, d_right, f_meta, 180)
+                right_w, _ = text_size(draw, disp_right, f_meta)
+                draw_sharp_text(img, (rx, d_cy), disp_right, f_meta, RGB_BLACK, anchor="rm")
+            if d_left:
+                max_left_w = max(120, (rx - bar_x0) - (right_w + 14 if right_w else 0))
+                disp_left = truncate_text(draw, d_left, f_meta_b, max_left_w)
+                draw_sharp_text(img, (bar_x0, d_cy), disp_left, f_meta_b, RGB_BLACK, anchor="lm")
 
     return img

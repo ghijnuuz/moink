@@ -426,6 +426,34 @@ class TestBigFontTemplates(unittest.TestCase):
             img = render_template("ai_quota", {"accounts": accs, "updated_at": "14:20"})
             _assert_valid_portrait_4color(self, img)
 
+        # Single-window detail row + two-window header compact note must both render strict 4-color
+        detail_accs = [
+            {
+                "name": "Agent Plan",
+                "plan": "ENTERPRISE",
+                "detail": {
+                    "tag": "USD",
+                    "left": "已用 $0.11 / $677.42",
+                    "right": "剩 $677.31",
+                    "compact": "$0.11/$677.42",
+                },
+                "windows": [
+                    {"name": "月", "used_pct": 0.0, "time_pct": 95.7, "pace": 0.0, "reset_in": "1天7h后重置"},
+                ],
+            },
+            {
+                "name": "Agent Plan 2W",
+                "plan": "ENTERPRISE",
+                "detail": {"tag": "USD", "left": "已用 $12.34 / $677.42", "compact": "$12.34/$677.42"},
+                "windows": [
+                    {"name": "月", "used_pct": 1.8, "time_pct": 50.0, "pace": 0.04, "reset_in": "15天后重置"},
+                    {"name": "加量", "used_pct": 10.0, "time_pct": None, "pace": 0.1, "reset_in": "剩$90.00"},
+                ],
+            },
+        ]
+        img_detail = render_template("ai_quota", {"accounts": detail_accs, "updated_at": "16:14"})
+        _assert_valid_portrait_4color(self, img_detail)
+
     def test_calendar_weather_extreme_aqi_and_negative_temps_strict_4color(self) -> None:
         cal = build_calendar_payload(date(2026, 1, 15), allow_network=False, days_by_year={2026: []})
         wx = {

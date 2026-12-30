@@ -485,7 +485,17 @@ def _parse_custom_account_json(
         )
     if not wins:
         return None
-    return {"name": name, "plan": plan, "windows": wins, "status": "ok"}
+    rec: Dict[str, Any] = {"name": name, "plan": plan, "windows": wins, "status": "ok"}
+    raw_detail = raw.get("detail")
+    if isinstance(raw_detail, dict):
+        detail: Dict[str, str] = {}
+        for k in ("tag", "left", "right", "compact"):
+            v = str(raw_detail.get(k) or "").strip()
+            if v:
+                detail[k] = v
+        if detail:
+            rec["detail"] = detail
+    return rec
 
 
 def _fetch_command_account(
@@ -545,7 +555,7 @@ def collect_ai_quota(
     """Collect sanitized quota records directly from agy CLI, codex app-server, and custom extensions."""
     now = time.time() if now_ts is None else float(now_ts)
     cfgs = accounts_cfg if accounts_cfg is not None else [
-        {"name": "Antigravity", "plan": "PRO", "source": "agy", "bucket_group": "Gemini Models"},
+        {"name": "Antigravity", "plan": "", "source": "agy", "bucket_group": "Gemini Models"},
         {"name": "Codex", "plan": "", "source": "codex"},
     ]
 

@@ -104,7 +104,7 @@ red_above = 1.2
 
 [[ai_quota.accounts]]
 name = "Antigravity"
-plan = "PRO"
+plan = ""                      # `agy usage --json` 不返回套餐名，留空不展示；如需显示可手动填写
 source = "agy"                 # 直接调用 `agy usage --json`
 bucket_group = "Gemini Models"
 
@@ -523,7 +523,7 @@ def _collect_ai_quota_cached(
         [c for c in accounts_cfg if isinstance(c, dict) and c.get("enabled", True)]
         if accounts_cfg is not None
         else [
-            {"name": "Antigravity", "plan": "PRO", "source": "agy", "bucket_group": "Gemini Models"},
+            {"name": "Antigravity", "plan": "", "source": "agy", "bucket_group": "Gemini Models"},
             {"name": "Codex", "plan": "", "source": "codex"},
         ]
     )
