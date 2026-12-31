@@ -1,5 +1,6 @@
 #include "desk_cmd.h"
 #include "ble_frame.h"
+#include "board_variant.h"
 #include "desk_frame.h"
 #include "desk_power.h"
 #include "desk_wallpaper.h"
@@ -15,6 +16,15 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+
+/* 兼容 R1.4.x 客户端的只读 preset 映射（R1.5.0+ 引脚已由 MOINK_HW 编译期固定）。 */
+#if MOINK_HW == MOINK_HW_FLY
+#define DESK_LEGACY_PRESET 0u
+#elif MOINK_HW == MOINK_HW_FPC_OLD || MOINK_HW == MOINK_HW_FPC_NEW || MOINK_HW == MOINK_HW_FPC_DEC
+#define DESK_LEGACY_PRESET 1u
+#else
+#define DESK_LEGACY_PRESET 2u
+#endif
 
 static char s_dev_id[8] = "";
 
@@ -58,14 +68,16 @@ int desk_cmd_format_status(char *out, size_t cap, int mtu_chunk)
 
     return snprintf(
         out, cap,
-        "MOINK_USB PONG id=%s ver=%s-desk api=%d panel=%s preset=%u vrot=%u "
+        "MOINK_USB PONG id=%s ver=%s-desk api=%d hw=%s has_lock=%d panel=%s preset=%u vrot=%u "
         "disp=%d disp_err=%d bat_mv=%d heap=%u usb=%d ble=1 ble_sec=%s bonded=%d%s "
         "wp_cnt=%d wp_cur=%d wp_act=%d wp_idle=%lu wp_rot=%lu live=%d tag=%016llX",
         desk_cmd_device_id(),
         MOINK_VERSION,
         MOINK_API_VERSION,
+        MOINK_HW_ID,
+        MOINK_HAS_SELF_LOCK,
         epd_panel_name((epd_panel_t)st->panel),
-        (unsigned)st->gpio_preset,
+        (unsigned)DESK_LEGACY_PRESET,
         (unsigned)st->vrot,
         desk_frame_busy() ? 1 : 0,
         desk_frame_last_error(),
@@ -116,8 +128,13 @@ void desk_cmd_handle_config(desk_reply_fn reply, void *ctx, uint8_t a0, uint8_t 
         return;
     }
 
-    const moink_settings_t *st = settings_get();
-    bool reboot_needed = false;
+    /* R1.5.0+ 引脚表由 MOINK_HW 编译期固定：校验在任何写入之前执行，保持原子性。
+       若客户端仍传历史 preset 且与本镜像一致则平滑兼容；不同则返回 hw_fixed。 */
+    if (a2 != DESK_ARG_KEEP && a2 != DESK_LEGACY_PRESET) {
+        desk_frame_nvs_write_end();
+        replyf(reply, ctx, "MOINK_USB ERR hw_fixed\n");
+        return;
+    }
 
     if (a0 == 0xFE) {
         settings_set_setup_done(1);
@@ -139,25 +156,14 @@ void desk_cmd_handle_config(desk_reply_fn reply, void *ctx, uint8_t a0, uint8_t 
         epd_set_vrot(vrot != 0);
     }
 
-    if (a2 != DESK_ARG_KEEP) {
-        if (a2 >= GPIO_PRESET_NPRESET) {
-            desk_frame_nvs_write_end();
-            replyf(reply, ctx, "MOINK_USB ERR bad_preset\n");
-            return;
-        }
-        if (a2 != st->gpio_preset) reboot_needed = true;
-        settings_set_gpio(a2, NULL);
-        if (a2 == GPIO_PRESET_LINE) desk_power_usb_monitor_start();
-    }
-
-    st = settings_get();
+    const moink_settings_t *st = settings_get();
     desk_frame_nvs_write_end();
     replyf(reply, ctx,
-           "MOINK_USB OK panel=%s vrot=%u preset=%u reboot_needed=%d\n",
+           "MOINK_USB OK panel=%s vrot=%u hw=%s preset=%u reboot_needed=0\n",
            epd_panel_name((epd_panel_t)st->panel),
            (unsigned)st->vrot,
-           (unsigned)st->gpio_preset,
-           reboot_needed ? 1 : 0);
+           MOINK_HW_ID,
+           (unsigned)DESK_LEGACY_PRESET);
 }
 
 void desk_cmd_handle_clear(desk_reply_fn reply, void *ctx, uint8_t a0)

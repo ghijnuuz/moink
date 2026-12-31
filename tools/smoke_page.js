@@ -17,14 +17,25 @@ const captive = fs.readFileSync(path.join(__dirname, "..", "src", "captive.c"), 
 const netifAp = fs.readFileSync(path.join(__dirname, "..", "src", "netif_ap.c"), "utf8");
 // R1.2.2：引脚运行时代化 / GPIO 预设 / 自锁脚 需在固件侧交叉校验
 const settingsH = fs.readFileSync(path.join(__dirname, "..", "src", "settings.h"), "utf8");
+const boardH = fs.readFileSync(path.join(__dirname, "..", "src", "board_variant.h"), "utf8");
 const epdDrvC = fs.readFileSync(path.join(__dirname, "..", "src", "epd_drv.c"), "utf8");
 const epdDrvH = fs.readFileSync(path.join(__dirname, "..", "src", "epd_drv.h"), "utf8");
 const sdkconfig = fs.readFileSync(path.join(__dirname, "..", "sdkconfig.moink"), "utf8");
 /* sdkconfig.moink 是构建产物（DO NOT EDIT），改配置要改 sdkconfig.defaults；
    这里对「意图值」断言默认值文件，构建后 moink 会跟着变。 */
 const sdkDefaults = fs.readFileSync(path.join(__dirname, "..", "sdkconfig.defaults"), "utf8");
-const mainC = fs.readFileSync(path.join(__dirname, "..", "src", "main.c"), "utf8");
+/* Issue #21 阶段一：按键 / 轮播 / 空闲回睡这些「固件动作」已从 main.c 搬到
+   actions.c，CPU 与 WiFi 省电策略搬到 power_policy.c。断言检查的是**行为是否还在**，
+   不是「代码在哪一行」，因此这里把三个装配/动作文件拼成一份固件视图再断言；
+   原子文件仍可用 mainC_ / actionsC 单独取用（需要判断归属时用）。 */
+const mainCOnly = fs.readFileSync(path.join(__dirname, "..", "src", "main.c"), "utf8");
+const actionsC = fs.readFileSync(path.join(__dirname, "..", "src", "actions.c"), "utf8");
+const powerPolicyC = fs.readFileSync(path.join(__dirname, "..", "src", "power_policy.c"), "utf8");
+const mainC = mainCOnly + "\n" + actionsC + "\n" + powerPolicyC;
 const powerC = fs.readFileSync(path.join(__dirname, "..", "src", "power.c"), "utf8");
+const powerH = fs.readFileSync(path.join(__dirname, "..", "src", "power.h"), "utf8");
+const otaC = fs.readFileSync(path.join(__dirname, "..", "src", "ota_web.c"), "utf8");
+const statusLedC = fs.readFileSync(path.join(__dirname, "..", "src", "status_led.c"), "utf8");
 // 版本号动态取自 version.h，避免每次升版都要改断言
 const versionH = fs.readFileSync(path.join(__dirname, "..", "src", "version.h"), "utf8");
 const VER = (/#define\s+MOINK_VERSION\s+"([^"]+)"/.exec(versionH) || [])[1] || "";
@@ -178,7 +189,9 @@ ok("R1.4.2 屏幕设置：上下颠倒搬进固件（页面不再转 180°）+ �
    && mainC.indexOf("epd_set_vrot(settings_get()->vrot != 0);") >= 0
    && epdDrvC.indexOf("void epd_set_vrot(bool on)") >= 0
    /* 整帧与局部刷都必须走同一条 vrot 分支，否则会出现「照片颠倒了、局部没颠倒」 */
-   && epdDrvC.indexOf("if (s_vrot) {\n            err = spi_tx(buf + (size_t)j * RB, RB);") >= 0
+   /* R1.5.5：A1 整帧改成 200 B 物理行，vrot 直写落在拼补白之前的那一步 */
+   && epdDrvC.indexOf("if (s_vrot) memcpy(img, buf + (size_t)j * RB, RB);") >= 0
+   && epdDrvC.indexOf("if (s_vrot) memcpy(mir, src, RB);") >= 0
    && epdDrvC.indexOf("fn(s_vrot ? j : (H - 1 - j), src, ctx);") >= 0
    /* 反例：hflip 这个死开关不许在任何地方复活 */
    && settingsH.indexOf("hflip") < 0
@@ -266,7 +279,7 @@ ok("R1.4.0-4 保存页一屏看全（面板加高 + 图槽定高）",
 ok("R1.4.0-4 不超时隐藏超时动作 + 自动唤醒",
    page.indexOf('id="actionRow"') >= 0
    && js.indexOf('var never = ($("sleepSel").value === "0");') >= 0
-   && js.indexOf('$("actionRow").style.display = never ? "none" : "";') >= 0
+   && js.indexOf('$("actionRow").style.display = (never || !DEV_HAS_LOCK) ? "none" : "";') >= 0
    && js.indexOf('$("sleepSel").addEventListener("change", syncPowerUI);') >= 0);
 ok("R1.4.0-4 远程图槽：账号口径不再点名 WebDAV",
    page.indexOf('placeholder="账号（可空）"') >= 0
@@ -416,51 +429,89 @@ ok("R1.2.2 frame version pinned to 1 (800x600 dropped)",
    js.indexOf("hdr[2] = 1;") >= 0 && js.indexOf("(PANEL.w === 800) ? 2 : 1") < 0);
 ok("R1.2.2 DEV_API kept",
    js.indexOf("var DEV_API = 0") >= 0 && js.indexOf("if (j.api != null) DEV_API") >= 0);
-ok("R1.2.2 GPIO 设置 UI (preset/custom/save/reboot/state)",
-   page.includes('id="gpioPreset"') && page.includes('id="gpioCustom"')
-   && page.includes('id="saveGpio"') && page.includes('id="saveGpioReboot"')
-   && page.includes('id="gpiomsg"')
-   && js.indexOf("function syncGpioSels") >= 0 && js.indexOf("function gpioPool") >= 0
-   && js.indexOf("function loadGpio") >= 0 && js.indexOf("function gpioFields") >= 0);
-ok("R1.2.2 GPIO 受限池 (ADC 0-4 / WAKE 0-5 / 白名单去自锁脚 2)",
-   js.indexOf("if (i === 0) return [0,1,2,3,4];") >= 0
-   && js.indexOf("if (i === 1) return [0,1,2,3,4,5];") >= 0
-   && js.indexOf("var GPIO_WHITE = [0,1,3,4,5,6,7,8,9,10];") >= 0
-   && js.indexOf('var GPIO_KEY   = ["adc","wake","sck","mosi","cs","dc","rst","busy"];') >= 0);
-ok("R1.2.2 自定义引脚以 p_* 提交、回读走 pins[] 数组",
-   js.indexOf('fields["p_" + GPIO_KEY[i]] = sel.value;') >= 0
-   && js.indexOf('if (k.indexOf("p_") === 0)') >= 0 && js.indexOf("s.pins[gi]") >= 0);
+ok("R1.5.0 页面：GPIO 运行时设置整块移除（无可改控件）",
+   page.indexOf('id="gpioPreset"') < 0 && page.indexOf('id="gpioCustom"') < 0
+   && page.indexOf('id="saveGpio"') < 0 && page.indexOf('id="lineNew"') < 0
+   && js.indexOf("syncGpioSels") < 0 && js.indexOf("loadGpio") < 0
+   && js.indexOf("GPIO_WHITE") < 0 && js.indexOf('k.indexOf("p_")') < 0);
+ok("R1.5.0 页面：只读硬件版本 + 无自锁隐藏「关机」",
+   page.includes('id="i-hw"') && page.indexOf("<span>硬件版本</span>") >= 0
+   && page.indexOf("<span>GPIO 版本</span>") < 0
+   && js.indexOf("var HW_NAME =") >= 0 && js.indexOf("DEV_HAS_LOCK") >= 0
+   && js.indexOf("function syncActionOptions") >= 0
+   && js.indexOf("!DEV_HAS_LOCK") >= 0
+   && js.indexOf('option[value="1"]') >= 0);
+ok("R1.5.0 页面：保存电源设置不再提交 line_v / 无旧 GPIO 字段",
+   js.indexOf("line_v") < 0 && js.indexOf("gpio_preset") < 0
+   && js.indexOf("s.has_lock == null") >= 0 && js.indexOf("syncActionOptions()") >= 0);
 ok("R1.2.2 保存并重启走 /api/reboot",
    js.indexOf('fetch(api("/api/reboot"), { method: "POST" })') >= 0);
-ok("R1.2.2 固件侧：引脚运行时化 + 三档预设 + 自锁脚 + 无 EPD_PIN_ 残留",
-   settingsH.indexOf("#define PIN_SELF_LOCK  2") >= 0
-   && settingsH.indexOf("GPIO_PRESET_LINE     1") >= 0
-   && settingsH.indexOf("GPIO_PRESET_BOARD    2") >= 0
-   && settingsH.indexOf("GPIO_PRESET_CUSTOM   3") >= 0
+ok("R1.5.0 固件侧：六类硬件编译期固定（board_variant.h；FPC 12月改版 GPIO1/2 互换）",
+   boardH.indexOf("MOINK_HW_FLY") >= 0 && boardH.indexOf("MOINK_HW_FPC_OLD") >= 0
+   && boardH.indexOf("MOINK_HW_FPC_NEW") >= 0 && boardH.indexOf("MOINK_HW_BOARD_OLD") >= 0
+   && boardH.indexOf("MOINK_HW_BOARD_NEW") >= 0 && boardH.indexOf("MOINK_HW_FPC_DEC") >= 0
+   && boardH.indexOf("MOINK_HW_MARKER") >= 0
+   && boardH.slice(boardH.indexOf("#elif MOINK_HW == MOINK_HW_BOARD_NEW")).indexOf("MOINK_HAS_SELF_LOCK 0") >= 0
+   && boardH.slice(boardH.indexOf("#elif MOINK_HW == MOINK_HW_BOARD_NEW")).indexOf("MOINK_HAS_SYSTEM_LED 1") >= 0
+   && boardH.slice(boardH.indexOf("#elif MOINK_HW == MOINK_HW_FPC_DEC")).indexOf("MOINK_HAS_SELF_LOCK 1") >= 0
+   && boardH.slice(boardH.indexOf("#elif MOINK_HW == MOINK_HW_FPC_DEC")).indexOf("MOINK_PIN_WAKE     2") >= 0
+   && boardH.indexOf("MOINK_PIN_SELF_LOCK 1") >= 0
+   && settingsH.indexOf("GPIO_PRESET_") < 0 && settingsH.indexOf("PIN_SELF_LOCK") < 0
+   && settingsC.indexOf("s_board_pins") >= 0
    && epdDrvC.indexOf("settings_pins()") >= 0 && epdDrvC.indexOf("EPD_PIN_") < 0);
 ok("R1.3.6 固件侧：自锁改由供电判据决定 + /api/reboot + 无 a1_mode",
    mainC.indexOf("power_lock_gpio_init();") >= 0
    && mainC.indexOf("power_lock_boot();") >= 0
    && mainC.indexOf("gpio_set_level((gpio_num_t)PIN_SELF_LOCK, 1);") < 0
    && mainC.indexOf('"/api/reboot"') >= 0 && mainC.indexOf("epd_set_a1_mode") < 0);
-ok("R1.3.6 固件侧：冷启动只认按键（判据内不读电压）+ 轮询 4.5 V/3 次去抖",
-   mainC.indexOf("power_usb_monitor_start();") >= 0
-   && powerC.slice(powerC.indexOf("bool power_lock_boot"),
-                   powerC.indexOf("void power_lock_release")).indexOf("power_vsys_mv") < 0
+ok("R1.5.0 固件：FPC 老排线 = 冷启动认按键 + 200ms USB 轮询，仅该变体编译",
+   powerC.indexOf("#if MOINK_FPC_OLD") >= 0
    && powerC.indexOf("#define USB_MV_THRESHOLD  4500") >= 0
    && powerC.indexOf("#define USB_HITS_NEED     3") >= 0
-   && powerC.indexOf("gpio_set_level((gpio_num_t)PIN_SELF_LOCK, s_lock_want ? 1 : 0);") >= 0);
-ok("R1.3.6/R1.4.0 固件侧：只有 FPC 老排线轮询 + 老排线电池态禁休眠",
-   powerC.split("!(st->gpio_preset == GPIO_PRESET_LINE && st->line_ver == LINE_VER_OLD)").length - 1 === 2
-   && mainC.indexOf("st->line_ver == LINE_VER_OLD") >= 0
-   && mainC.indexOf("power_self_locked()") >= 0
-   && settingsC.indexOf('read_u8("line_v"') >= 0
-   && settingsH.indexOf("#define LINE_VER_NEW      1") >= 0);
-ok("R1.3.6 页面：排线版本勾选 + line_v 提交 + 仅排线档显示",
-   page.indexOf('id="lineNew"') >= 0
-   && page.indexOf("syncLineVer") >= 0
-   && page.indexOf('line_v: $("lineNew").checked ? 1 : 0') >= 0
-   && page.indexOf('(v === "1") ? "" : "none"') >= 0);
+   && powerC.indexOf("MOINK_PIN_SELF_LOCK, s_lock_want ? 1 : 0") >= 0
+   && powerC.indexOf("#if MOINK_HAS_SELF_LOCK") >= 0
+   && mainC.indexOf("#if MOINK_FPC_OLD") >= 0
+   && powerC.indexOf("usb_poll_cb") >= 0
+   && powerC.indexOf("MOINK_PIN_WAKE") >= 0);
+ok("R1.5.0 固件：无自锁变体不编自锁/轮询，关机强制改深睡，重启走 esp_restart",
+   powerC.indexOf("bool power_self_locked(void) { return false; }") >= 0
+   && powerC.indexOf("restart via esp_restart") >= 0
+   && settingsC.indexOf("if (!MOINK_HAS_SELF_LOCK) s_cfg.timeout_action = SETT_ACTION_SLEEP;") >= 0
+   && settingsC.indexOf("if (!MOINK_HAS_SELF_LOCK) v = SETT_ACTION_SLEEP;") >= 0
+   && mainC.indexOf("settings_set_gpio") < 0 && mainC.indexOf('"line_v"') < 0
+   && statusLedC.indexOf("status_led_activity") >= 0 && statusLedC.indexOf("LED_ON_LEVEL   0") >= 0);
+ok("PR #19 自动唤醒自定义间隔：1–1440 分钟",
+   page.indexOf('id="wakeCustomRow"') >= 0 && page.indexOf('id="wakeMin"') >= 0
+   && page.indexOf('<option value="wakecust">自定义…</option>') >= 0
+   && js.indexOf('=== "wakecust"') >= 0 && js.indexOf("mins * 60") >= 0
+   && js.indexOf("mins >= 1 && mins <= 1440") >= 0
+   && js.indexOf('wake_s: wakeVal') >= 0 && js.indexOf("line_v") < 0);
+ok("PR #18 按键反馈灯：飞线版 GPIO8；新整合板走 GPIO2 系统 LED，不占 GPIO8",
+   boardH.indexOf("MOINK_HAS_KEY_LED  1") >= 0
+   && boardH.indexOf("MOINK_PIN_KEY_LED   8") >= 0
+   && boardH.slice(boardH.indexOf("#elif MOINK_HW == MOINK_HW_BOARD_NEW")).indexOf("MOINK_HAS_KEY_LED  0") >= 0
+   && boardH.indexOf("新整合板 LED 在 GPIO2") >= 0
+   && mainC.indexOf("status_led_key_flash()") >= 0
+   && mainC.indexOf("status_led_key_tick()") >= 0
+   && mainC.indexOf("KEY_LED_GPIO") < 0
+   && statusLedC.indexOf("MOINK_HAS_KEY_LED") >= 0
+   && statusLedC.indexOf("LED_PIN         MOINK_PIN_LED") >= 0
+   && statusLedC.indexOf("LED_PIN         MOINK_PIN_KEY_LED") >= 0
+   && statusLedC.indexOf("LED_KEY_US      100000") >= 0);
+ok("Issue #15 软重启按上电处理：RTC 标记防止误判定时唤醒（任何 sleep_s）",
+   powerC.indexOf("SOFT_RESTART_MAGIC") >= 0
+   && powerC.indexOf("RTC_DATA_ATTR static uint32_t s_soft_restart_magic") >= 0
+   && powerC.indexOf("bool power_take_soft_restart(void)") >= 0
+   && (powerC.split("s_soft_restart_magic = SOFT_RESTART_MAGIC").length - 1) >= 2
+   && powerH.indexOf("bool power_take_soft_restart(void);") >= 0
+   && mainC.indexOf("if (power_take_soft_restart())") >= 0
+   && mainC.indexOf("actions_set_wake(0);") >= 0
+   && mainC.indexOf("power_set_auto_wake(wake == ACT_WAKE_TIMER && settings_get()->sleep_s != 0)") >= 0);
+ok("R1.5.0 固件：OTA 按硬件变体标记校验",
+   otaC.indexOf("MOINK_HW_MARKER") >= 0
+   && otaC.indexOf("image_has_variant_marker") >= 0
+   && otaC.indexOf('"wrong hardware variant"') >= 0
+   && mainC.indexOf('ESP_LOGE(TAG, "[hw] %s", MOINK_HW_MARKER)') >= 0);
 // R1.2.2：升级不再全量重置设置，只清理本版已废弃的键（a1_mode / a11_var）。
 const rfu = settingsC.slice(settingsC.indexOf("void settings_reset_for_upgrade"));
 ok("R1.2.2 固件侧：升级只清废弃键、不重置用户设置",
@@ -571,12 +622,14 @@ ok("R1.2.2 applyPanelGeom(A1) keeps 768x552 and returns false",
 sandbox.applyPanelGeom(0);   /* 还原 */
 eq("R1.1.0 GEOM_SRC default geometry", sandbox.GEOM_SRC.w + "x" + sandbox.GEOM_SRC.h, "552x768");
 
-ok("R1.2.0 状态栏单版本号 (版本 + GPIO 版本；不露接口，无 fw/page 双行)",
-   page.includes('id="i-verD"') && page.includes('id="i-gpio"')
-   && page.indexOf("<span>GPIO 版本</span>") >= 0
-   /* R1.4.1：帧契约号 api 只参与能力判断，不再显示给用户 */
+ok("R1.5.0 状态栏单版本号 + 只读硬件版本（不露接口，无 fw/page 双行）",
+   page.includes('id="i-verD"') && page.includes('id="i-hw"')
+   && page.indexOf("<span>硬件版本</span>") >= 0
    && page.indexOf('id="i-apiD"') < 0
-   && js.indexOf('var GPIO_NAME = { 0: "默认", 1: "FPC 排线", 2: "整合版", 3: "自定义" };') >= 0
+   && js.indexOf("var HW_NAME = {") >= 0
+   && js.indexOf('fly: "飞线版"') >= 0
+   && js.indexOf('board_new: "新整合板"') >= 0
+   && js.indexOf('fpc_dec: "FPC 12月改版"') >= 0
    && page.indexOf('id="i-fw"') < 0 && page.indexOf('id="i-page"') < 0);
 ok("R1.2.0 热更页落后固件时红字警示 (DEV_FW + verNum + j.ver||j.fw)",
    js.indexOf('var DEV_FW = "";') >= 0 && js.indexOf("function verNum(v)") >= 0
@@ -675,9 +728,9 @@ ok("R1.3.2 固件侧：旧「唤醒即切图 / pending 未清」逻辑已移除"
    && mainC.indexOf("waiting") < 0
    && mainC.indexOf("btn: single click (wake only)") >= 0);
 ok("R1.3.2 固件侧：按键任务早于 store_init、display_task 最后启动",
-   mainC.indexOf("xTaskCreate(button_task") >= 0
-   && mainC.indexOf("xTaskCreate(button_task") < mainC.indexOf("store_init();")
-   && mainC.indexOf("xTaskCreate(display_task") > mainC.indexOf("start_server()"));
+   mainC.indexOf("actions_start_button_task();") >= 0
+   && mainC.indexOf("actions_start_button_task();") < mainC.indexOf("store_init();")
+   && mainC.indexOf("actions_start_display_task();") > mainC.indexOf("start_server()"));
 ok("R1.3.0 页面：图库卡片 + 大图预览层元素",
    page.indexOf('id="galGrid"') >= 0 && page.indexOf('id="carouselClear"') >= 0
    && page.indexOf('id="prevOverlay"') >= 0 && page.indexOf('id="prevCanvas"') >= 0
@@ -702,9 +755,9 @@ ok("R1.3.2 契约：已记录按键动作与刷屏解耦",
    && contract.indexOf("长按") >= 0 && contract.indexOf("20 s") >= 0
    && contract.indexOf("UI 队列") >= 0);
 ok("R1.3.2 固件侧：唤醒来源识别（button / timer / power_on / other）",
-   mainC.indexOf("WAKE_SRC_BUTTON") >= 0 && mainC.indexOf("WAKE_SRC_TIMER") >= 0
-   && mainC.indexOf("WAKE_SRC_POWER_ON") >= 0
-   && mainC.indexOf("wake_src_from_bits") >= 0
+   mainC.indexOf("ACT_WAKE_BUTTON") >= 0 && mainC.indexOf("ACT_WAKE_TIMER") >= 0
+   && mainC.indexOf("ACT_WAKE_POWER_ON") >= 0
+   && mainC.indexOf("wake_from_bits") >= 0
    && mainC.indexOf("wake_reason") >= 0
    && mainC.indexOf("wake_bits") >= 0);
 ok("R1.3.2 固件侧：唤醒补双击窗口收紧到 1.5 s",
@@ -731,8 +784,8 @@ ok("R1.3.2 契约：唤醒来源已写入 §6 与 /api/info 字段表",
    contract.indexOf("wake_reason") >= 0
    && contract.indexOf("按键 > 定时 > 其他") >= 0
    && contract.indexOf("`wake_bits`") >= 0);
-ok("R1.4.0-3 电源默认：关机 + 3 分钟（含一次性迁移）",
-   settingsC.indexOf(".timeout_action = SETT_ACTION_OFF,") >= 0
+ok("R1.5.0 电源默认：有自锁=关机 / 无自锁=休眠 + 3 分钟（含一次性迁移）",
+   settingsC.indexOf("MOINK_HAS_SELF_LOCK ? SETT_ACTION_OFF : SETT_ACTION_SLEEP,") >= 0
    && settingsC.indexOf(".sleep_s     = SETT_SLEEP_3MIN,") >= 0
    && settingsC.indexOf('read_u8("def2", &def2);') >= 0
    && settingsC.indexOf("defaults migrated") >= 0
@@ -742,13 +795,13 @@ ok("R1.3.3 固件侧：超时动作（休眠 / 关机）可配",
    && settingsH.indexOf("timeout_action") >= 0
    && mainC.indexOf("settings_set_timeout_action") >= 0
    && mainC.indexOf("settings_set_wake_show") >= 0);
-ok("R1.3.3 固件侧：关机 = 拉低自锁脚 GPIO2",
+ok("R1.3.3/R1.5.0 固件侧：关机 = 拉低自锁脚 GPIO2（有自锁硬件才编译）",
    powerC.indexOf("void power_self_lock_off(void)") >= 0
-   && powerC.indexOf("gpio_set_level((gpio_num_t)PIN_SELF_LOCK, 0)") >= 0
+   && powerC.indexOf("gpio_set_level((gpio_num_t)MOINK_PIN_SELF_LOCK, 0)") >= 0
    && mainC.indexOf("power_self_lock_off();") >= 0);
 ok("R1.3.3 固件侧：定时唤醒自动切图（默认开）",
    settingsC.indexOf(".wake_show   = 1") >= 0
-   && mainC.indexOf("s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show") >= 0
+   && mainC.indexOf("wake == ACT_WAKE_TIMER && settings_get()->wake_show") >= 0
    && mainC.indexOf("timer wake: auto carousel next") >= 0);
 ok("R1.3.3 页面：电源管理（超时动作 + 唤醒后切图 + 自锁提示）",
    page.indexOf("超时动作") >= 0 && page.indexOf('id="actionSel"') >= 0
@@ -1041,7 +1094,7 @@ ok("R1.4.11 icon input cell, date custom page, no date width handle, settings re
    /* 设置：设备设置下全是第 2 栏下拉；屏幕与 GPIO 分开 */
    && /<h3>设备设置<\/h3>/.test(page)
    && /<summary>\s*屏幕<\/summary>/.test(page)
-   && /<summary>\s*GPIO<\/summary>/.test(page)
+   && !/<summary>\s*GPIO<\/summary>/.test(page)
    && !/屏幕与 GPIO/.test(page)
    /* 统一选项外观：底 #f7f3ea、选中橙底白字 */
    && /\.chips span\{[\s\S]{0,180}?background:#f7f3ea/.test(page)
@@ -1104,7 +1157,7 @@ ok("R1.4.0 build: comment-free prod page + commented dev page, single version",
    /* R1.4.x：发版只动 version.h，断言跟着 VER（局部批次号可带） */
    && prod.indexOf('moink-page-version" content="' + VER + '"') >= 0
    && page.indexOf('moink-page-version" content="' + VER + '"') >= 0
-   && /#define MOINK_VERSION\s+"R1\.4\.\d+(-\d+)?"/.test(versionH));
+   && /#define MOINK_VERSION\s+"R1\.\d+\.\d+(-\d+)?"/.test(versionH));
 
 // 2026-11-16 根因：TIME_WAIT 120 s + 13 条并发连接把 ~39 KB 堆榨干 → 网页打不开。
 // 那几项（MSL 2 s / keep-alive / gzip）是当时的修复，压回去会立刻复发。
@@ -1207,14 +1260,16 @@ ok("2026-11-29 帧 scratch 按需擦除（不再整片 128 KB）",
    && frameC.indexOf("int frame_blob_begin(size_t total)") >= 0
    && frameC.indexOf("frame_blob_begin((size_t)req->content_len)") >= 0);
 
-ok("2026-11-29 首次引导：网页弹窗三步 + 设备侧 setup_done",
+ok("R1.5.0 首次引导：网页两步（屏型 → WiFi）+ 设备侧 setup_done",
    page.indexOf('id="ob"') >= 0
    && page.indexOf('data-ob="0"') >= 0
    && page.indexOf('data-ob="1"') >= 0
-   && page.indexOf('data-ob="2"') >= 0
+   && page.indexOf('data-ob="2"') < 0
+   && page.indexOf('name="obG"') < 0 && page.indexOf("obLine") < 0
    && js.indexOf("function onboardMaybe()") >= 0
    && js.indexOf("setup_done=1") >= 0
-   && js.indexOf("obSaveHardware()") >= 0
+   && js.indexOf("obSavePanel()") >= 0
+   && js.indexOf("obSaveHardware") < 0
    && mainC.indexOf('kv_get(body, "setup_done"') >= 0
    && mainC.indexOf('\\"setup_done\\":%u') >= 0
    && settingsC.indexOf('read_u8("setup"') >= 0
@@ -1249,7 +1304,7 @@ ok("2026-11-29 提示与事实对齐（耗时 / OTA 是否重置设置 / 探测�
    && js.indexOf("改用 USB 线刷") >= 0);
 
 ok("2026-11-29 刷机脚本双模式：整包 / 保留 NVS",
-   flashPy.indexOf("def choose_mode(preset, port, binfile, size)") >= 0
+   flashPy.indexOf('def choose_mode(preset, port, binfile, size, hw_name="")') >= 0
    && flashPy.indexOf("NVS_OFF  = 0x9000") >= 0
    && flashPy.indexOf("def build_flash_cmd(base, mode, binfile)") >= 0
    && flashPy.indexOf("def _slice(src, start, end, dst)") >= 0
@@ -1298,10 +1353,13 @@ ok("构图旋转：照片不被 img{max-width:100%} 夹扁，且与取景框同�
 // R1.4.2：驱动提速 / 局部黑白快刷（不并入 PR #9 的 HEIC 与蓝灯）
 // =====================================================================
 ok("R1.4.2 驱动：BUSY 改等下降沿（删掉固定 14 s 猜时间）+ SPI 4 MHz",
-   epdDrvC.indexOf("static int epd_wait_drive(") >= 0
+   /* R1.5.2（Issue #26）：判据不变，只是把「等下降沿 + 等释放」拆成
+      epd_wait_edge + epd_refresh_poll（长等待交给调用方），断言跟着查新函数。 */
+   epdDrvC.indexOf("epd_wait_edge(2000)") >= 0
    && epdDrvC.indexOf("no BUSY falling edge") >= 0
    && epdDrvC.indexOf("14000") < 0
-   && epdDrvC.indexOf("epd_wait_drive(2000, busy_ms)") >= 0
+   && epdDrvC.indexOf("int epd_refresh_begin(") >= 0
+   && epdDrvC.indexOf("int epd_refresh_poll(") >= 0
    /* 2026-12-04 真机：8 MHz 长事务采样失步会写花且可能卡 BUSY，退回 4 MHz。
       整帧 106 KB 在 4 MHz 只有 0.21 s，相对 10~40 s 的波形无意义。 */
    && epdDrvC.indexOf("#define SPI_HZ        4000000") >= 0);
@@ -1310,12 +1368,12 @@ ok("R1.4.2 局部快刷：自定义 LUT + 整行带宽 + 2bit 动作位 + ptest 
    epdDrvC.indexOf("part_lut_build_bw") >= 0
    && epdDrvC.indexOf("epd_cmd(0x20, s_part_lut, sizeof(s_part_lut))") >= 0
    && epdDrvC.indexOf("int epd_partial_apply(epd_partial_row_fn fn, void *ctx)") >= 0
-   /* 窗口固定整屏 + 行序与整帧相同（面板行 <- payload 行 + 整行 180°） */
-   && epdDrvC.indexOf("epd_set_window(W, 0, H - 1);") >= 0
+   /* R1.5.5：窗口跟着 800 宽的控制器画布走 + 行序与整帧相同（面板行 <- payload 行 + 整行 180°） */
+   && epdDrvC.indexOf("epd_set_window(A1_PHYS_W, 0, H - 1);") >= 0
    && epdDrvC.indexOf("fn(s_vrot ? j : (H - 1 - j), src, ctx);") >= 0
-   && epdDrvC.indexOf("row_mirror(row, src, RB, false);") >= 0
-   /* 反例：不许再出现任何自造的窗口换算（前几轮翻错就是它） */
-   && epdDrvC.indexOf("epd_set_window_rect") < 0
+   && epdDrvC.indexOf("row_mirror(mir, src, RB, false);") >= 0
+   /* 反例：整屏窗那条生产路径不许再出现任何自造换算（前几轮翻错就是它）；
+      ROI 的换算式只能出现在 epd_partial_apply_rect() 里（见下方 R1.5.4 断言）。 */
    && epdDrvC.indexOf("epd_partial_band") < 0
    && epdDrvC.indexOf("epd_partial_set_frames") >= 0
    && epdDrvH.indexOf("int epd_partial_apply(epd_partial_row_fn fn, void *ctx)") >= 0
@@ -1323,6 +1381,39 @@ ok("R1.4.2 局部快刷：自定义 LUT + 整行带宽 + 2bit 动作位 + ptest 
    && mainC.indexOf('{ .uri = "/api/ptest"') >= 0
    /* 局部刷是 A1 专属，A0 必须明确拒绝 */
    && epdDrvC.indexOf("if (!s_prof->linear) return -1;") >= 0);
+
+/* R1.5.4（Issue #29）：局部快刷的 PTL 真窗口 ROI。
+   换算照搬参考实现（玻璃 [x,x+w) -> RAM [768-x-w, 767-x]，等价于它的 800-32-x-w），
+   每行只发窗内 w/4 字节；且它只能是可选能力 —— 生产路径（epd_partial_apply /
+   番茄钟局刷）必须还留在整屏窗上，否则就是「悄悄改了已验证路径」。 */
+const pomoC = fs.readFileSync(path.join(__dirname, "..", "src", "pomo.c"), "utf8");
+ok("R1.5.4/R1.5.5 ROI 真窗口：镜像 PTL 换算 + 只发窗内带宽 + 生产路径仍是整屏窗",
+   epdDrvC.indexOf("const int ram_x0  = A1_PHYS_W - x - w;") >= 0
+   && epdDrvC.indexOf("epd_set_window_rect(ram_x0, ram_x1, tx_j0, tx_j1);") >= 0
+   && epdDrvC.indexOf("spi_tx(row + slice, (size_t)(w / 4))") >= 0
+   && epdDrvC.indexOf("int epd_partial_apply_rect(int x, int y, int w, int h, epd_partial_row_fn fn,") >= 0
+   && epdDrvC.indexOf("int epd_partial_rect_selftest(") >= 0
+   && epdDrvH.indexOf("int epd_partial_apply_rect(") >= 0
+   && mainCOnly.indexOf('kv_get(q + 1, "roi", v, sizeof(v))') >= 0
+   && mainCOnly.indexOf("frame_partial_roi_selftest") >= 0
+   /* 反例：ROI 不许出现在生产调用链上 */
+   && pomoC.indexOf("epd_partial_apply_rect") < 0
+   && frameC.indexOf("epd_partial_apply_rect") < 0
+   && frameC.indexOf("frame_partial_roi_selftest") >= 0);
+
+/* R1.5.5（Issue #31）：A1 按参考项目写满控制器 800x600 画布 + 32 px 补白。
+   四条硬约束：画布尺寸 / 补白字节 / 600 行 / 整帧窗口。 */
+ok("R1.5.5 A1 控制器画布 800x600 + 32 px 补白 + 600 行整帧",
+   epdDrvC.indexOf("#define A1_PHYS_W      800") >= 0
+   && epdDrvC.indexOf("#define A1_PHYS_H      600") >= 0
+   && epdDrvC.indexOf("#define A1_VIS_XOFF    32") >= 0
+   && epdDrvC.indexOf("a1_phys_row(row, img, 0x55)") >= 0        /* 整帧：补白 = 白 */
+   && epdDrvC.indexOf("a1_phys_row(row, mir, 0x00)") >= 0        /* 局刷：补白 = 不动位 */
+   && epdDrvC.indexOf("epd_set_window(A1_PHYS_W, 0, A1_PHYS_H - 1)") >= 0
+   && epdDrvC.indexOf("for (int j = H; j < A1_PHYS_H && err == ESP_OK; j++)") >= 0
+   && epdDrvC.indexOf("s_out_w = A1_PHYS_W;") >= 0
+   && epdDrvC.indexOf("epd_write_frame_a1_phys") >= 0
+   && epdDrvC.indexOf("epd_write_frame_a1_seq552") < 0);         /* 旧折中路径必须删净 */
 
 /* 明确不并入：HEIC 解码器 338 KB（占 OTA 槽 23%）、唤醒键蓝灯 */
 ok("R1.4.2 不并入 PR #9：无 heic2any / 无蓝灯",
@@ -1336,6 +1427,13 @@ ok("R1.4.2 不并入 PR #9：无 heic2any / 无蓝灯",
 const uiC = fs.readFileSync(path.join(__dirname, "..", "src", "ui.c"), "utf8");
 const canvasC = fs.readFileSync(path.join(__dirname, "..", "src", "manual_canvas.c"), "utf8");
 const previewPy = fs.readFileSync(path.join(__dirname, "..", "tools", "preview_templates.py"), "utf8");
+ok("PR #20 负号位置：对准数字墨迹视觉中心（draw_utf8 / number_midline / 预览同源）",
+   canvasC.indexOf("baseline_y - h * 3 / 8") >= 0
+   && canvasC.indexOf("baseline - em_h * 3 / 8") >= 0
+   && canvasC.indexOf("baseline_y - h / 14") < 0
+   && canvasC.indexOf("baseline - em_h / 14") < 0
+   && previewPy.indexOf("baseline_y - em_h * 3 // 8") >= 0
+   && previewPy.indexOf("baseline_y - em_h // 14") < 0);
 const genFontPy = fs.readFileSync(path.join(__dirname, "..", "tools", "gen_font.py"), "utf8");
 ok("R1.4.3 看板：模式更名 + 未联网提示 + 设置收进看板面板",
    page.indexOf("看板") >= 0

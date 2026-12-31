@@ -22,6 +22,15 @@ from .daemon import (
 from .providers.ai_quota import resolve_agy_bin, resolve_codex_bin
 from .transport import ESP32C3_VID, list_usb_ports
 
+HW_NAMES = {
+    "fly": "飞线版",
+    "fpc_old": "FPC 老排线",
+    "fpc_new": "FPC 新排线",
+    "fpc_dec": "FPC 12月改版",
+    "board_old": "老整合板",
+    "board_new": "新整合板",
+}
+
 
 @dataclass
 class DoctorCheck:
@@ -263,9 +272,29 @@ def check_device_handshake(
         )
     )
 
+    hw = info.get("hw")
     preset = info.get("preset")
     panel = info.get("panel")
-    if preset == "2" and panel == "A1":
+    if hw:
+        hw_label = HW_NAMES.get(hw, hw)
+        if panel == "A1":
+            checks.append(
+                DoctorCheck(
+                    name="硬件配置",
+                    status="ok",
+                    summary=f"{hw_label} ({hw}) + A1 屏",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="硬件配置",
+                    status="warn",
+                    summary=f"{hw_label} ({hw}) · 当前 panel={panel}（非 A1 屏默认档）",
+                    hint="如为 A1 屏，执行：moink device setup --panel A1",
+                )
+            )
+    elif preset == "2" and panel == "A1":
         checks.append(
             DoctorCheck(
                 name="硬件配置",

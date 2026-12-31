@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-package_desk_bins.py —— 独立的 MoInk Desk (env:moink_desk) 固件打包脚本。
+package_desk_bins.py —— 独立的 MoInk Desk (env:moink_desk / env:moink_desk_<hw>) 固件打包脚本。
 
 与原版 tools/package_bins.py 完全隔离：
-  - 仅从 .pio/build/moink_desk 读取产物，不会误打原版 moink 固件，也不会改动 flash_kit/；
-  - 打包前校验 firmware.bin 中包含 Desk 固件标记，防止张冠李戴；
-  - 产出 moink_desk_app.bin（保留 NVS 刷机/OTA）与 moink_desk_merged.bin（0x0 整包）。
+  - 仅从 .pio/build/moink_desk* 读取产物，不会误打原版 moink 固件，也不会改动 flash_kit/；
+  - 打包前校验 firmware.bin 中包含 Desk 固件标记及对应硬件变体标记，防止张冠李戴；
+  - 默认（老整合板 board_old）产出 moink_desk_app.bin 与 moink_desk_merged.bin；
+    指定 --hw <hw> 时编译 env:moink_desk_<hw> 并产出 moink_desk_<hw>_app.bin / _merged.bin。
 
 用法（在仓库根目录，使用受管 .venv）：
     .venv/bin/python tools/package_desk_bins.py --build
+    .venv/bin/python tools/package_desk_bins.py --hw board_new --build
     .venv/bin/python tools/package_desk_bins.py
 """
 
@@ -26,10 +28,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DESK_BUILD_DIR = ROOT / ".pio" / "build" / "moink_desk"
 DESK_MARKERS = (b"MoInk Desk", b"moink_desk", b"-desk")
+HW_CHOICES = ("fly", "fpc_old", "fpc_new", "fpc_dec", "board_old", "board_new")
+DEFAULT_HW = "board_old"
 
 
-def verify_desk_firmware(app_bin: Path) -> None:
-    """Verify `app_bin` is an ESP32 image built from env:moink_desk (not stock moink)."""
+def verify_desk_firmware(app_bin: Path, expected_hw: str | None = None) -> None:
+    """Verify `app_bin` is an ESP32 image built from env:moink_desk* (not stock moink)."""
     data = app_bin.read_bytes()
     if len(data) < 32 or data[0] != 0xE9:
         raise RuntimeError(f"{app_bin} 不是合法的 ESP32 镜像（首字节非 0xE9）")
@@ -37,6 +41,12 @@ def verify_desk_firmware(app_bin: Path) -> None:
         raise RuntimeError(
             f"{app_bin} 未检测到 MoInk Desk 固件标记，拒绝打包（防止误把原版固件打成 Desk 包）"
         )
+    if expected_hw:
+        hw_marker = f"MOINK_HW_VARIANT:{expected_hw}".encode("ascii")
+        if hw_marker not in data:
+            raise RuntimeError(
+                f"{app_bin} 未检测到硬件变体标记 {hw_marker.decode()}，拒绝打包"
+            )
 
 
 def _check_looks_merged(merged_bin: Path, app_bin: Path) -> None:
@@ -55,34 +65,43 @@ def _check_looks_merged(merged_bin: Path, app_bin: Path) -> None:
 
 
 def package_desk_bins(
-    build_dir: Path = DESK_BUILD_DIR,
+    build_dir: Path | None = None,
     out_dir: Path = ROOT,
     run_build: bool = False,
+    hw: str | None = None,
 ) -> tuple[Path, Path]:
+    if hw is not None and hw not in HW_CHOICES:
+        raise ValueError(f"未知硬件变体 {hw!r}，可选：{', '.join(HW_CHOICES)}")
+
+    pio_env = f"moink_desk_{hw}" if hw else "moink_desk"
+    expected_hw = hw or DEFAULT_HW
+    eff_build_dir = build_dir if build_dir is not None else (ROOT / ".pio" / "build" / pio_env)
+
     if run_build:
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         subprocess.run(
-            [sys.executable, "-m", "platformio", "run", "-e", "moink_desk"],
+            [sys.executable, "-m", "platformio", "run", "-e", pio_env],
             cwd=str(ROOT),
             env=env,
             check=True,
         )
 
-    boot = build_dir / "bootloader.bin"
-    part = build_dir / "partitions.bin"
-    app = build_dir / "firmware.bin"
+    boot = eff_build_dir / "bootloader.bin"
+    part = eff_build_dir / "partitions.bin"
+    app = eff_build_dir / "firmware.bin"
     for p in (boot, part, app):
         if not p.is_file():
             raise FileNotFoundError(
-                f"缺少编译产物: {p}（可加 --build 先编译 env:moink_desk）"
+                f"缺少编译产物: {p}（可加 --build 先编译 env:{pio_env}）"
             )
 
-    verify_desk_firmware(app)
+    verify_desk_firmware(app, expected_hw=expected_hw)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    app_out = out_dir / "moink_desk_app.bin"
-    merged_out = out_dir / "moink_desk_merged.bin"
+    prefix = f"moink_desk_{hw}" if hw else "moink_desk"
+    app_out = out_dir / f"{prefix}_app.bin"
+    merged_out = out_dir / f"{prefix}_merged.bin"
 
     shutil.copyfile(app, app_out)
     subprocess.run(
@@ -115,17 +134,24 @@ def package_desk_bins(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="打包 MoInk Desk (env:moink_desk) 刷机镜像")
-    ap.add_argument("--build", action="store_true", help="打包前先编译 env:moink_desk")
-    ap.add_argument("--build-dir", default=str(DESK_BUILD_DIR), help="编译产物目录")
+    ap = argparse.ArgumentParser(description="打包 MoInk Desk (env:moink_desk*) 刷机镜像")
+    ap.add_argument("--build", action="store_true", help="打包前先编译对应 env")
+    ap.add_argument(
+        "--hw",
+        choices=HW_CHOICES,
+        default=None,
+        help="硬件变体（省略则用默认 env:moink_desk，对应老整合板 board_old）",
+    )
+    ap.add_argument("--build-dir", default=None, help="自定义编译产物目录")
     ap.add_argument("--out-dir", default=str(ROOT), help="输出目录（默认仓库根目录）")
     args = ap.parse_args(argv)
 
     try:
         app_out, merged_out = package_desk_bins(
-            build_dir=Path(args.build_dir),
+            build_dir=Path(args.build_dir) if args.build_dir else None,
             out_dir=Path(args.out_dir),
             run_build=args.build,
+            hw=args.hw,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

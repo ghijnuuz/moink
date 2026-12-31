@@ -76,7 +76,7 @@ moink service stop
 > **V1.0 整合板电源特性**：彻底断电后插 USB 或放无线充上，需**按一下机身按键开机**（`moink_desk` 上电立刻拉高 `GPIO2` 自锁常开；长按按键 3 秒主动关机）。USB 线刷期间请**按住按键不放**直到写完。
 
 ```bash
-# 编译打包 moink_desk 固件
+# 编译打包 moink_desk 固件（默认老整合板 board_old；其它硬件加 --hw <fly|fpc_old|fpc_new|fpc_dec|board_old|board_new>）
 .venv/bin/python tools/package_desk_bins.py --build
 
 # 线刷整包（方式 1 = 首次清 NVS；方式 2 = 保留已有设置与壁纸）
@@ -86,8 +86,8 @@ moink service stop
 moink device scan
 moink device status
 
-# 写入 V1.0 整合板引脚 (preset=2) + A1 屏并安全软重启
-moink device setup --preset board --panel A1 --reboot
+# 配置屏型为 A1（R1.5.0+ 引脚已由固件变体编译期固定，无需再设 --preset）
+moink device setup --panel A1
 
 # 画面上下颠倒时翻转（立即生效）
 moink device setup --vrot 1

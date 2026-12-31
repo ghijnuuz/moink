@@ -11,11 +11,13 @@
  */
 
 #include "ble_frame.h"
+#include "board_variant.h"
 #include "desk_frame.h"
 #include "desk_power.h"
 #include "desk_wallpaper.h"
 #include "epd_drv.h"
 #include "settings.h"
+#include "status_led.h"
 #include "store.h"
 #include "usb_frame.h"
 #include "version.h"
@@ -49,15 +51,20 @@ static void frame_task(void *arg)
     }
 }
 
-/* 不修改原版 settings.c，在 Desk 层确认 "moink" 命名空间已擦除提交 */
+/* 不修改原版 settings.c，在 Desk 层确认 "moink" 命名空间已擦除提交，
+   并沿用 R1.5.2 (#24) 保留硬件描述项 panel / vrot，避免 A1 屏复位被打回 A0。 */
 static int desk_factory_reset_moink_nvs(void)
 {
+    const uint8_t keep_panel = settings_get()->panel;
+    const uint8_t keep_vrot  = settings_get()->vrot;
     settings_factory_reset();
 
     nvs_handle_t h;
     esp_err_t e = nvs_open("moink", NVS_READWRITE, &h);
     if (e == ESP_OK) {
         e = nvs_erase_all(h);
+        if (e == ESP_OK) e = nvs_set_u8(h, "panel", keep_panel);
+        if (e == ESP_OK) e = nvs_set_u8(h, "vrot", keep_vrot);
         if (e == ESP_OK) e = nvs_commit(h);
         nvs_close(h);
     } else if (e == ESP_ERR_NVS_NOT_FOUND) {
@@ -102,6 +109,8 @@ static void button_task(void *arg)
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(BTN_SAMPLE_MS));
+        status_led_key_tick();
+        status_led_tick();
         TickType_t now = xTaskGetTickCount();
         int raw = gpio_get_level(btn);
 
@@ -116,6 +125,7 @@ static void button_task(void *arg)
                 continue;
             }
             if (stable == 0) {
+                status_led_key_flash();
                 t_down = now;
                 off_armed = false;
                 second = (st == ST_WAIT_SECOND);
@@ -264,10 +274,11 @@ void app_main(void)
     usb_frame_start();
     ble_frame_start();
 
-    ESP_LOGI(TAG, "MoInk Desk %s ready (panel=%s, preset=%u, vrot=%u, ble_pin=%s, bonded=%d)",
+    ESP_LOGE(TAG, "[hw] %s", MOINK_HW_MARKER);   /* 将硬件变体标记压入镜像，便于同变体 OTA 校验 */
+    ESP_LOGI(TAG, "MoInk Desk %s ready (hw=%s, panel=%s, vrot=%u, ble_pin=%s, bonded=%d)",
              MOINK_VERSION,
+             MOINK_HW_ID,
              epd_panel_name((epd_panel_t)settings_get()->panel),
-             (unsigned)settings_get()->gpio_preset,
              (unsigned)settings_get()->vrot,
              ble_frame_pin_enabled() ? "ON" : "OFF",
              ble_frame_bonded_count());

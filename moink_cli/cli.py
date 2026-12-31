@@ -76,6 +76,14 @@ from .wallpaper_index import (
 
 PRESET_MAP = {"default": 0, "line": 1, "board": 2, "0": 0, "1": 1, "2": 2}
 PRESET_LABEL = {"0": "默认 (preset=0)", "1": "排线 (preset=1)", "2": "整合板 (preset=2)"}
+HW_LABEL = {
+    "fly": "飞线版 (hw=fly)",
+    "fpc_old": "FPC 老排线 (hw=fpc_old)",
+    "fpc_new": "FPC 新排线 (hw=fpc_new)",
+    "fpc_dec": "FPC 12月改版 (hw=fpc_dec)",
+    "board_old": "老整合板 (hw=board_old)",
+    "board_new": "新整合板 (hw=board_new)",
+}
 PANEL_MAP = {"a0": PANEL_A0, "a1": PANEL_A1, "0": PANEL_A0, "1": PANEL_A1}
 
 
@@ -311,10 +319,14 @@ def _format_status_human(endpoint: Optional[str], info: Dict[str, str]) -> str:
     ver = info.get("ver", "?")
     api = info.get("api", "?")
     panel = info.get("panel", "?")
+    hw = info.get("hw")
     preset = info.get("preset", "?")
-    preset_txt = PRESET_LABEL.get(preset, f"自定义 (preset={preset})")
+    if hw:
+        hw_txt = HW_LABEL.get(hw, f"自定义 (hw={hw})")
+    else:
+        hw_txt = PRESET_LABEL.get(preset, f"自定义 (preset={preset})")
     vrot = "倒装 180°" if info.get("vrot") == "1" else "正装"
-    lines.append(f"固件硬件 : {ver} (api={api}) · {panel} 屏 · {preset_txt} · {vrot}")
+    lines.append(f"固件硬件 : {ver} (api={api}) · {panel} 屏 · {hw_txt} · {vrot}")
 
     try:
         bat_mv = int(info.get("bat_mv", "0"))
@@ -350,7 +362,12 @@ def _format_status_human(endpoint: Optional[str], info: Dict[str, str]) -> str:
     wp_policy = "自动切图关闭" if info.get("wp_idle", "0") == "0" else f"空闲 {wp_idle} 切换 · 轮换 {wp_rot}"
     lines.append(f"空闲壁纸 : {wp_cnt}/{WP_MAX_SLOTS} 张（当前 {wp_act} · 槽 #{wp_cur} · {wp_policy}）")
 
-    if preset != "2" or panel != "A1":
+    if hw:
+        if panel != "A1":
+            lines.append("")
+            lines.append("提示：若你使用的是 A1 屏，可运行一次：")
+            lines.append("  moink device setup --panel A1")
+    elif preset != "2" or panel != "A1":
         lines.append("")
         lines.append("提示：若你使用的是 V1.0 整合板 + A1 屏，可运行一次：")
         lines.append("  moink device setup --preset board --panel A1 --reboot")

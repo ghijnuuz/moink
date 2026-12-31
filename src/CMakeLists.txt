@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 
 if(CONFIG_BT_NIMBLE_ENABLED)
-    # MoInk Desk 精简版（env:moink_desk）：USB + BLE 5.0 双通道，无 Wi-Fi / 网页 / 看板
+    # MoInk Desk 精简版（env:moink_desk*）：USB + BLE 5.0 双通道，无 Wi-Fi / 网页 / 看板
     set(MOINK_DESK_SRCS
-        "main_desk.c" "epd_drv.c" "settings.c" "store.c"
+        "main_desk.c" "epd_drv.c" "settings.c" "store.c" "status_led.c"
         "desk_power.c" "desk_frame.c" "desk_wallpaper.c" "desk_cmd.c"
         "usb_frame.c" "ble_frame.c")
 
@@ -17,12 +17,13 @@ if(CONFIG_BT_NIMBLE_ENABLED)
     set_property(SOURCE ${MOINK_DESK_SRCS} APPEND PROPERTY OBJECT_DEPENDS
                  "${CMAKE_CURRENT_SOURCE_DIR}/version.h")
 else()
-    # MoInk 原版完整固件（env:moink）：SoftAP + STA + 内嵌控制页 + 图库 + 看板 + OTA
+    # MoInk 原版完整固件（env:moink_*）：SoftAP + STA + 内嵌控制页 + 图库 + 看板 + OTA
     set(MOINK_SRCS
         "main.c" "epd_drv.c" "settings.c" "netif_ap.c" "captive.c"
         "ota_web.c" "frame.c" "power.c" "store.c" "net_fetch.c"
         "rotation.c" "font_bitmap.c" "manual_canvas.c" "fb.c" "ui.c"
-        "netdata.c" "screen.c")
+        "netdata.c" "screen.c" "status_led.c"
+        "actions.c" "power_policy.c")
 
     idf_component_register(
         SRCS ${MOINK_SRCS}

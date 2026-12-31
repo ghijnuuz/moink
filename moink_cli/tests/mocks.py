@@ -61,11 +61,23 @@ class MockMoinkCore:
         disp_err: int = 0,
         device_id: Optional[str] = None,
         legacy_no_wallpaper: bool = False,
+        hw: Optional[str] = None,
+        has_lock: Optional[int] = None,
     ) -> None:
         self.device_id = device_id or _next_mock_device_id()
         self.legacy_no_wallpaper = legacy_no_wallpaper
+        self.hw = hw
+        if has_lock is not None:
+            self.has_lock: Optional[int] = has_lock
+        elif hw is not None:
+            self.has_lock = 0 if hw in ("fly", "board_new") else 1
+        else:
+            self.has_lock = None
         self.panel = panel
-        self.preset = preset
+        if hw is not None and preset == 2:
+            self.preset = 0 if hw == "fly" else (1 if hw.startswith("fpc_") else 2)
+        else:
+            self.preset = preset
         self.vrot = vrot
         self.setup_done = 1
         self.ble_pin: Optional[int] = None
@@ -168,8 +180,10 @@ class MockMoinkCore:
             else self.wp_cur
         )
         tag_str = self.live_tag if self.live_shown else ("0" * 16)
+        ver_str = "R1.5.5-desk" if self.hw is not None else "R1.4.4-desk"
+        hw_part = f"hw={self.hw} has_lock={self.has_lock} " if self.hw is not None else ""
         return (
-            f"MOINK_USB PONG id={self.device_id} ver=R1.4.4-desk api=2 panel={pname} "
+            f"MOINK_USB PONG id={self.device_id} ver={ver_str} api=2 {hw_part}panel={pname} "
             f"preset={self.preset} vrot={self.vrot} disp={self.disp} disp_err={self.disp_err} "
             f"bat_mv=4120 heap=145000 usb={usb} ble=1 ble_sec={sec} bonded={self.bonded}"
             f"{mtu_part} wp_cnt={self._store_count()} wp_cur={cur_val} "
@@ -191,6 +205,8 @@ class MockMoinkCore:
         return self.core_status_line(usb=usb, mtu_chunk=mtu_chunk)
 
     def core_handle_config(self, a0: int, a1: int, a2: int) -> str:
+        if self.hw is not None and a2 != ARG_KEEP and a2 != self.preset:
+            return "MOINK_USB ERR hw_fixed"
         reboot_needed = 0
         if a0 == 0xFE:
             self.setup_done = 1
@@ -200,13 +216,14 @@ class MockMoinkCore:
             self.panel = a0 & 0x7F
         if a1 != ARG_KEEP:
             self.vrot = 1 if a1 else 0
-        if a2 != ARG_KEEP:
+        if self.hw is None and a2 != ARG_KEEP:
             if a2 != self.preset:
                 reboot_needed = 1
             self.preset = a2
+        hw_part = f"hw={self.hw} " if self.hw is not None else ""
         return (
             f"MOINK_USB OK panel={'A1' if self.panel == 1 else 'A0'} "
-            f"vrot={self.vrot} preset={self.preset} reboot_needed={reboot_needed}"
+            f"vrot={self.vrot} {hw_part}preset={self.preset} reboot_needed={reboot_needed}"
         )
 
     def core_handle_clear(self, a0: int) -> str:
@@ -381,6 +398,8 @@ class MockMoinkStream(MockMoinkCore):
         disp_err: int = 0,
         device_id: Optional[str] = None,
         legacy_no_wallpaper: bool = False,
+        hw: Optional[str] = None,
+        has_lock: Optional[int] = None,
     ) -> None:
         super().__init__(
             panel=panel,
@@ -390,6 +409,8 @@ class MockMoinkStream(MockMoinkCore):
             disp_err=disp_err,
             device_id=device_id,
             legacy_no_wallpaper=legacy_no_wallpaper,
+            hw=hw,
+            has_lock=has_lock,
         )
         self.inject_log_noise = inject_log_noise
         self._tx_to_host = bytearray()
@@ -523,6 +544,8 @@ class MockBLEBackend(MockMoinkCore):
         device_id: Optional[str] = None,
         legacy_no_wallpaper: bool = False,
         simulate_truncated_notify: bool = False,
+        hw: Optional[str] = None,
+        has_lock: Optional[int] = None,
     ) -> None:
         super().__init__(
             panel=panel,
@@ -532,6 +555,8 @@ class MockBLEBackend(MockMoinkCore):
             disp_err=disp_err,
             device_id=device_id,
             legacy_no_wallpaper=legacy_no_wallpaper,
+            hw=hw,
+            has_lock=has_lock,
         )
         self._mtu = mtu
         self._label = label or f"ble:MoInk-{self.device_id}"

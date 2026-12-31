@@ -1609,6 +1609,49 @@ class TestHardeningAndCleanupRegressions(unittest.TestCase):
         self.assertEqual(r4["action"], "pushed")
         self.assertEqual(ping_calls, [])
 
+    def test_r155_compile_time_hw_variant_status_doctor_and_config(self) -> None:
+        from moink_cli.cli import _format_status_human
+        from moink_cli.doctor import check_device_handshake
+
+        # R1.5.5 board_new (no self-lock) with A1 panel
+        mock_new = MockMoinkStream(panel=1, hw="board_new", device_id="N155")
+        cli = MoinkUSBClient(port="/dev/cu.r155", stream=mock_new)
+        info = cli.ping()
+        self.assertEqual(info["ver"], "R1.5.5-desk")
+        self.assertEqual(info["hw"], "board_new")
+        self.assertEqual(info["has_lock"], "0")
+        self.assertEqual(info["preset"], "2")
+
+        human = _format_status_human("/dev/cu.r155", info)
+        self.assertIn("新整合板 (hw=board_new)", human)
+        self.assertNotIn("--preset board", human)
+
+        checks = check_device_handshake(
+            client_factory=lambda: MoinkUSBClient(port="/dev/cu.r155", stream=mock_new)
+        )
+        self.assertTrue(all(c.status == "ok" for c in checks), checks)
+        self.assertTrue(any("新整合板 (board_new) + A1 屏" in c.summary for c in checks))
+
+        # Matching preset succeeds cleanly with reboot_needed=0; mismatched preset fails with hw_fixed
+        rep_ok = cli.configure(panel=1, vrot=1, preset=2)
+        self.assertEqual(rep_ok["hw"], "board_new")
+        self.assertEqual(rep_ok["reboot_needed"], "0")
+        with self.assertRaises(MoinkTransportError) as ctx:
+            cli.configure(panel=0, preset=1)
+        self.assertIn("编译期固定", str(ctx.exception))
+        # Atomic rejection: panel must remain A1 (1)
+        self.assertEqual(mock_new.panel, 1)
+
+        # fpc_dec with A0 panel warns about panel without suggesting --preset
+        mock_dec = MockMoinkStream(panel=0, hw="fpc_dec", device_id="D155")
+        checks_dec = check_device_handshake(
+            client_factory=lambda: MoinkUSBClient(port="/dev/cu.fpc", stream=mock_dec)
+        )
+        hw_chk = next(c for c in checks_dec if c.name == "硬件配置")
+        self.assertEqual(hw_chk.status, "warn")
+        self.assertIn("FPC 12月改版 (fpc_dec)", hw_chk.summary)
+        self.assertNotIn("--preset", hw_chk.hint or "")
+
 
 if __name__ == "__main__":
     unittest.main()

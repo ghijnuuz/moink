@@ -511,7 +511,39 @@
  *     旧代码无条件 power_set_auto_wake(true)，power_should_sleep() 把 limit=0
  *     改写成 180 s 窗口。现仅 s_wake_src==TIMER && sleep_s!=0 时开启自动唤醒档。
  * ──────────────────────────────────────────────────────────────── */
+/* ----------------------------------------------------------------
+ * R1.5.1（2026-12-29）：合并 PR #20 —— 温度负号位置修正（api 仍为 2）
+ *   - draw_utf8() 的 '-' 由 baseline_y - h/14 改为 baseline_y - h*3/8，负号落在
+ *     数字墨迹视觉中心（原贴底像下划线）；manual_canvas_number_midline() 同步，
+ *     preview_templates.py 主机预览同源。
+ *   - 仅竖直位置变化，字宽 / 步进 / 排版坐标与分区表不变。
+ * ---------------------------------------------------------------- */
+/* ----------------------------------------------------------------
+ * R1.5.0（2026-12-28）：硬件变体编译期固定 —— 六类 GPIO 版本入固件（api 仍为 2）
+ *   - 新增 src/board_variant.h（MOINK_HW=1..6）：fly / fpc_old / fpc_new / fpc_dec /
+ *     board_old / board_new；platformio.ini 拆 6 个 env，各带 -DMOINK_HW=N。
+ *   - fpc_dec（FPC 12月改版）GPIO1/GPIO2 互换：唤醒 GPIO2、自锁 GPIO1；带 CH213K。
+ *   - 删除运行时的 GPIO 预设 / 自定义引脚 / 排线版本（NVS 旧键升级时清理），
+ *     /api/info、/api/settings 增只读 hw / has_lock，页面去掉 GPIO 设置与引导接法步。
+ *   - 无自锁硬件（fly / board_new）：超时动作只保留深睡，隐藏关机；重启改 esp_restart()。
+ *   - 新整合板：原自锁脚 GPIO2 改为系统 LED（低电平亮），电源/活动状态由 status_led.c 驱动。
+ *   - OTA 按镜像内 MOINK_HW_MARKER 校验变体，不匹配返回 400 wrong hardware variant。
+ * ---------------------------------------------------------------- */
+/* ----------------------------------------------------------------
+ * R1.5.5（2026-12-31）：正式版 —— 固化 R1.5.2 ~ R1.5.5 四个开发批次（api 仍为 2）
+ *   - R1.5.2（#21/#24/#26）：动作层与省电策略拆成 actions.c / power_policy.c 并开
+ *     CONFIG_PM_ENABLE；恢复出厂把 panel / vrot 写回 NVS（A1 屏不再被打回 A0）；
+ *     epd_refresh_begin()/poll() 两段式刷新 + 波形时长校验，/api/info 出 rf_*。
+ *   - R1.5.3（#23）：修「INFO 日志少传实参」导致的 MCAUSE 0x5 崩溃；新增
+ *     tools/check_logargs.py 门禁（格式串实参个数静态校验）。
+ *   - R1.5.4（#29）：局部快刷接 PTL 真窗口 ROI（/api/ptest?roi=x,y,w,h），
+ *     生产路径仍是整屏窗；方案文档 §7。
+ *   - R1.5.5（#31）：A1 驱动按参考项目 panyihang/3.98Inch-ESP32C3-EPD 改成
+ *     800×600 控制器画布 + 32 px 补白 + 600 行整帧，生产局刷与 ROI 同步改成
+ *     200 B 物理行；真机肉眼确认显示正确。A0 与 vrot 未动。方案文档 §8。
+ *   - 帧契约 api 仍为 2，分区表与帧格式零变动 ⇒ 可从 R1.5.1 直接 OTA。
+ * ---------------------------------------------------------------- */
 #define MOINK_API_VERSION   2
-#define MOINK_VERSION       "R1.4.4"
+#define MOINK_VERSION       "R1.5.5"
 
 #endif /* MOINK_VERSION_H */

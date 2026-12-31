@@ -318,8 +318,14 @@ class BaseMoinkClient:
         a2 = ARG_KEEP if preset is None else (preset & 0xFF)
         rep = self._send_ctrl(build_usb_cmd(CMD_CONFIG, a0, a1, a2), timeout=4.0)
         if rep.get("status") != "OK":
-            if rep.get("detail", "").startswith("busy"):
+            detail = rep.get("detail", "")
+            if detail.startswith("busy"):
                 raise MoinkBusyError("设备忙，请稍后再试")
+            if detail.startswith("hw_fixed"):
+                raise MoinkTransportError(
+                    "R1.5.0+ 固件硬件引脚已在编译期固定，无法运行时修改 --preset；"
+                    "如需更换硬件版本请刷入对应的 moink_desk_<hw> 固件"
+                )
             raise MoinkTransportError(f"配置失败: {rep.get('raw')}")
         _require_fields(rep, ("panel", "vrot", "preset", "reboot_needed"), "配置硬件")
         return rep
