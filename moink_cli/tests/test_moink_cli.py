@@ -491,6 +491,15 @@ class TestReviewRegressions(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
+        # Must reuse stock tools/package_bins.py HW_VARIANTS without drift
+        stock_spec = importlib.util.spec_from_file_location(
+            "stock_package_bins", REPO_ROOT / "tools" / "package_bins.py"
+        )
+        assert stock_spec and stock_spec.loader
+        stock_mod = importlib.util.module_from_spec(stock_spec)
+        stock_spec.loader.exec_module(stock_mod)
+        self.assertEqual(mod.HW_CHOICES, tuple(hw for _, hw, _ in stock_mod.HW_VARIANTS))
+
         with tempfile.TemporaryDirectory() as td:
             fake_stock = Path(td) / "stock_firmware.bin"
             fake_stock.write_bytes(b"\xe9" + b"\x00" * 64 + b"MoInk R1.4.4 SoftAP")
@@ -498,8 +507,16 @@ class TestReviewRegressions(unittest.TestCase):
                 mod.verify_desk_firmware(fake_stock)
 
             fake_desk = Path(td) / "desk_firmware.bin"
-            fake_desk.write_bytes(b"\xe9" + b"\x00" * 64 + b"MoInk Desk R1.4.4-desk")
+            fake_desk.write_bytes(
+                b"\xe9" + b"\x00" * 64 + b"MoInk Desk R1.5.5-desk MOINK_HW_VARIANT:board_old"
+            )
             mod.verify_desk_firmware(fake_desk)
+            mod.verify_desk_firmware(fake_desk, expected_hw="board_old")
+            with self.assertRaises(RuntimeError):
+                mod.verify_desk_firmware(fake_desk, expected_hw="board_new")
+
+            with self.assertRaises(ValueError):
+                mod.package_desk_bins(out_dir=Path(td), hw="invalid_hw")
 
 
 class TestIdleWallpaper(unittest.TestCase):

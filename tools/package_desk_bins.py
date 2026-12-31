@@ -3,7 +3,8 @@
 """
 package_desk_bins.py —— 独立的 MoInk Desk (env:moink_desk / env:moink_desk_<hw>) 固件打包脚本。
 
-与原版 tools/package_bins.py 完全隔离：
+与原版 tools/package_bins.py 保持写入隔离、只读复用硬件变体表（HW_VARIANTS）：
+  - 硬件变体列表直接从同目录 tools/package_bins.py 读取，不改动原版脚本，避免上游合并冲突；
   - 仅从 .pio/build/moink_desk* 读取产物，不会误打原版 moink 固件，也不会改动 flash_kit/；
   - 打包前校验 firmware.bin 中包含 Desk 固件标记及对应硬件变体标记，防止张冠李戴；
   - 默认（老整合板 board_old）产出 moink_desk_app.bin 与 moink_desk_merged.bin；
@@ -28,8 +29,44 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DESK_BUILD_DIR = ROOT / ".pio" / "build" / "moink_desk"
 DESK_MARKERS = (b"MoInk Desk", b"moink_desk", b"-desk")
-HW_CHOICES = ("fly", "fpc_old", "fpc_new", "fpc_dec", "board_old", "board_new")
 DEFAULT_HW = "board_old"
+
+_FALLBACK_STOCK_HW_VARIANTS: tuple[tuple[str, str, str], ...] = (
+    ("moink_fly", "fly", "飞线版"),
+    ("moink_fpc_old", "fpc_old", "FPC 老排线"),
+    ("moink_fpc_new", "fpc_new", "FPC 新排线"),
+    ("moink_fpc_dec", "fpc_dec", "FPC 12月改版"),
+    ("moink_board_old", "board_old", "老整合板"),
+    ("moink_board_new", "board_new", "新整合板"),
+)
+
+
+def _load_desk_hw_variants() -> tuple[tuple[str, str, str], ...]:
+    """Read HW_VARIANTS from stock tools/package_bins.py without modifying it."""
+    stock_path = Path(__file__).resolve().with_name("package_bins.py")
+    raw = None
+    if stock_path.is_file():
+        spec = importlib.util.spec_from_file_location("_moink_stock_package_bins", stock_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            raw = getattr(mod, "HW_VARIANTS", None)
+
+    variants = raw if (isinstance(raw, (list, tuple)) and raw) else _FALLBACK_STOCK_HW_VARIANTS
+    parsed: list[tuple[str, str, str]] = []
+    for item in variants:
+        if isinstance(item, (list, tuple)) and len(item) >= 3:
+            hw = str(item[1])
+            label = str(item[2])
+            parsed.append((f"moink_desk_{hw}", hw, label))
+    if not parsed:
+        return tuple((f"moink_desk_{hw}", hw, label) for _, hw, label in _FALLBACK_STOCK_HW_VARIANTS)
+    return tuple(parsed)
+
+
+HW_VARIANTS = _load_desk_hw_variants()
+HW_CHOICES = tuple(hw for _, hw, _ in HW_VARIANTS)
+HW_LABELS = {hw: label for _, hw, label in HW_VARIANTS}
 
 
 def verify_desk_firmware(app_bin: Path, expected_hw: str | None = None) -> None:
@@ -134,13 +171,14 @@ def package_desk_bins(
 
 
 def main(argv: list[str] | None = None) -> int:
+    hw_help_items = "、".join(f"{hw}({HW_LABELS[hw]})" for hw in HW_CHOICES)
     ap = argparse.ArgumentParser(description="打包 MoInk Desk (env:moink_desk*) 刷机镜像")
     ap.add_argument("--build", action="store_true", help="打包前先编译对应 env")
     ap.add_argument(
         "--hw",
         choices=HW_CHOICES,
         default=None,
-        help="硬件变体（省略则用默认 env:moink_desk，对应老整合板 board_old）",
+        help=f"硬件变体（省略则用默认 env:moink_desk，对应 {DEFAULT_HW}；可选：{hw_help_items}）",
     )
     ap.add_argument("--build-dir", default=None, help="自定义编译产物目录")
     ap.add_argument("--out-dir", default=str(ROOT), help="输出目录（默认仓库根目录）")
